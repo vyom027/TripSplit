@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">TripSplit</string>
+    <string name="widget_name">Trip balance</string>
+    <string name="widget_description">Shows what you owe or get back on your current trip</string>
 </resources>

@@ -2,9 +2,7 @@
 <resources>
 
     <style name="Theme.TripSplit" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">@color/splash_background</item>
-        <item name="android:navigationBarColor">@color/splash_background</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/splash_background</item>
     </style>
 
     <style name="Theme.TripSplit.Splash" parent="Theme.SplashScreen">

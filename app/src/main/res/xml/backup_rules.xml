@@ -1,13 +1,22 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Auto Backup for Android 11 and older. Android 12 and newer read data_extraction_rules.xml,
+   which backs up the same files.
+
+   Only what TripSplit needs to come back on a new phone is backed up: the trip database, the
+   per-trip identities (user_prefs) and the theme / notification settings. Everything else is
+   left out, including the Firebase sign-in, so a restored phone always signs in again with a new
+   anonymous account and never reuses another phone's session.
+
+   On a restored phone the server decides what still works: the first refused read or write makes
+   the sync engine register this phone again with the link it was set up with. A manager gets back
+   in with the manager link. A member link is already claimed by the old phone, so that trip shows
+   "You no longer have access to this trip" and the member asks the manager for a new link
+   (nothing keeps retrying in the background).
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="." />
+    <include domain="sharedpref" path="user_prefs.xml" />
+    <include domain="sharedpref" path="theme_prefs.xml" />
+    <include domain="sharedpref" path="notification_state.xml" />
 </full-backup-content>

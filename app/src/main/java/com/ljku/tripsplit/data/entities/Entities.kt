@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.ljku.tripsplit.domain.ExpenseItem
 import com.ljku.tripsplit.domain.PaidShare
 import com.ljku.tripsplit.domain.SplitShare
 
@@ -21,7 +22,8 @@ data class TripEntity(
     val locked: Boolean = false,
     val archived: Boolean = false,
     val unlocked: Boolean = false,
-    val categoryBudgets: Map<String, Long> = emptyMap()
+    val categoryBudgets: Map<String, Long> = emptyMap(),
+    val kittyHolderId: String? = null
 )
 
 @Entity(
@@ -42,7 +44,8 @@ data class MemberEntity(
     val name: String,
     val upiId: String? = null,
     val inviteToken: String = "",
-    val role: String = "MEMBER"
+    val role: String = "MEMBER",
+    val claimedBy: String? = null
 )
 
 @Entity(
@@ -69,7 +72,11 @@ data class ExpenseEntity(
     val category: String = "Other",
     val notes: String? = null,
     val isPersonal: Boolean = false,
-    val personalMemberId: String? = null
+    val personalMemberId: String? = null,
+    val items: List<ExpenseItem> = emptyList(),
+    val extraAmount: Long = 0,
+    val createdBy: String? = null,
+    val updatedAt: Long = 0
 )
 
 @Entity(
@@ -90,7 +97,9 @@ data class SettlementEntity(
     val fromMemberId: String,
     val toMemberId: String,
     val amount: Long,
-    val settledAt: Long
+    val settledAt: Long,
+    val note: String? = null,
+    val upiRef: String? = null
 )
 
 @Entity(
@@ -121,5 +130,64 @@ data class ExpenseRequestEntity(
     val personalMemberId: String? = null,
     val receiptUri: String? = null,
     val status: String = "PENDING",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val items: List<ExpenseItem> = emptyList(),
+    val extraAmount: Long = 0
+)
+
+@Entity(
+    tableName = "comments",
+    foreignKeys = [
+        ForeignKey(
+            entity = TripEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["tripId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("tripId"), Index("expenseId")]
+)
+data class CommentEntity(
+    @PrimaryKey val id: String,
+    val tripId: String,
+    val expenseId: String,
+    val memberId: String,
+    val text: String,
+    val createdAt: Long
+)
+
+@Entity(
+    tableName = "activity",
+    foreignKeys = [
+        ForeignKey(
+            entity = TripEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["tripId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("tripId"), Index("createdAt")]
+)
+data class ActivityEntity(
+    @PrimaryKey val id: String,
+    val tripId: String,
+    val memberId: String?,
+    val type: String,
+    val message: String,
+    val refId: String?,
+    val createdAt: Long
+)
+
+/**
+ * Outbox of local changes that still have to reach Firestore. A row only says "this document
+ * changed"; when flushing, the current local row is uploaded, or the remote document is deleted
+ * if the local row no longer exists. No foreign key: the outbox must survive a trip deletion.
+ */
+@Entity(tableName = "pending_sync", primaryKeys = ["collection", "docId"])
+data class PendingSyncEntity(
+    val tripId: String,
+    /** "trip", "members", "expenses", "settlements", "requests", "comments", "activity". */
+    val collection: String,
+    val docId: String,
+    val queuedAt: Long
 )

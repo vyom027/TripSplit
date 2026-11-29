@@ -1,450 +1,679 @@
 package com.ljku.tripsplit.data
 
-import com.ljku.tripsplit.data.daos.TripDao
-import com.ljku.tripsplit.data.entities.ExpenseEntity
-import com.ljku.tripsplit.data.entities.ExpenseRequestEntity
-import com.ljku.tripsplit.data.entities.MemberEntity
-import com.ljku.tripsplit.data.entities.SettlementEntity
-import com.ljku.tripsplit.data.entities.TripEntity
+import androidx.room.withTransaction
+import com.ljku.tripsplit.data.entities.PendingSyncEntity
+import com.ljku.tripsplit.domain.ActivityEntry
+import com.ljku.tripsplit.domain.ActivityType
+import com.ljku.tripsplit.domain.Comment
 import com.ljku.tripsplit.domain.Expense
 import com.ljku.tripsplit.domain.ExpenseRequest
-import com.ljku.tripsplit.domain.ExpenseRequestStatus
 import com.ljku.tripsplit.domain.InviteLinks
 import com.ljku.tripsplit.domain.Member
 import com.ljku.tripsplit.domain.MemberRole
+import com.ljku.tripsplit.domain.Money
 import com.ljku.tripsplit.domain.Settlement
 import com.ljku.tripsplit.domain.SettlementEngine
-import com.ljku.tripsplit.domain.SplitMode
 import com.ljku.tripsplit.domain.Trip
+import com.ljku.tripsplit.domain.TripIdentity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 
-class TripRepository(private val tripDao: TripDao) {
+/** Names of the Firestore collections, also used as outbox keys. */
+object SyncCollections {
+    const val TRIP = "trip"
+    const val MEMBERS = "members"
+    const val EXPENSES = "expenses"
+    const val SETTLEMENTS = "settlements"
+    const val REQUESTS = "requests"
+    const val COMMENTS = "comments"
+    const val ACTIVITY = "activity"
 
-    suspend fun createTrip(trip: Trip, members: List<Member>) {
-        val preparedMembers = members.map { member ->
-            member.copy(
-                inviteToken = member.inviteToken.ifBlank { InviteLinks.newToken() }
-            )
-        }
-        val manager = preparedMembers.firstOrNull { it.role == MemberRole.MANAGER }
-            ?: preparedMembers.firstOrNull()
-        val preparedTrip = trip.copy(
-            managerMemberId = trip.managerMemberId ?: manager?.id,
-            managerRecoveryToken = trip.managerRecoveryToken?.ifBlank { null } ?: InviteLinks.newToken(),
-            memberIds = preparedMembers.map { it.id }
-        )
-        val withManagerRole = preparedMembers.map { member ->
-            if (member.id == preparedTrip.managerMemberId) member.copy(role = MemberRole.MANAGER)
-            else member.copy(role = MemberRole.MEMBER)
-        }
-        tripDao.insertTrip(preparedTrip.toEntity())
-        tripDao.insertMembers(withManagerRole.map { it.toEntity() })
-    }
+    /** Manager only: make Firestore invites match the local member tokens. docId = tripId. */
+    const val INVITES = "invites"
 
-    suspend fun updateTripWithMembers(trip: Trip, members: List<Member>, removedMemberIds: List<String>) {
-        val remaining = members.map { member ->
-            member.copy(inviteToken = member.inviteToken.ifBlank { InviteLinks.newToken() })
-        }
-        val expenses = tripDao.getExpensesForTripOnce(trip.id).map { it.toDomain() }
-        val sanitized = SettlementEngine.sanitizeExpensesAfterMemberRemoval(
-            expenses = expenses,
-            remainingMemberIds = remaining.map { it.id },
-            removedIds = removedMemberIds.toSet()
-        )
-        tripDao.insertTrip(trip.copy(memberIds = remaining.map { it.id }).toEntity())
-        removedMemberIds.forEach { tripDao.deleteMember(it) }
-        tripDao.insertMembers(remaining.map { it.toEntity() })
-        val sanitizedIds = sanitized.map { it.id }.toSet()
-        expenses.filter { it.id !in sanitizedIds }.forEach { tripDao.deleteExpense(it.id) }
-        sanitized.forEach { tripDao.insertExpense(it.toEntity()) }
-    }
-
-    suspend fun saveTrip(trip: Trip) {
-        tripDao.insertTrip(trip.toEntity())
-    }
-
-    suspend fun saveExpense(expense: Expense) {
-        tripDao.insertExpense(expense.toEntity())
-    }
-
-    suspend fun addExpense(expense: Expense) = saveExpense(expense)
-
-    suspend fun deleteExpense(expenseId: String) {
-        tripDao.deleteExpense(expenseId)
-    }
-
-    suspend fun recordSettlement(settlement: Settlement) {
-        tripDao.insertSettlement(settlement.toEntity())
-    }
-
-    suspend fun deleteSettlement(settlementId: String) {
-        tripDao.deleteSettlement(settlementId)
-    }
-
-    suspend fun addMember(member: Member) {
-        val withToken = member.copy(inviteToken = member.inviteToken.ifBlank { InviteLinks.newToken() })
-        tripDao.insertMembers(listOf(withToken.toEntity()))
-    }
-
-    suspend fun saveMember(member: Member) {
-        tripDao.insertMembers(listOf(member.toEntity()))
-    }
-
-    suspend fun regenerateMemberToken(member: Member): Member {
-        val updated = member.copy(inviteToken = InviteLinks.newToken())
-        saveMember(updated)
-        return updated
-    }
-
-    suspend fun regenerateManagerRecovery(trip: Trip): Trip {
-        val updated = trip.copy(managerRecoveryToken = InviteLinks.newToken())
-        saveTrip(updated)
-        return updated
-    }
-
-    suspend fun ensureInviteTokens(tripId: String) {
-        val trip = tripDao.getTripByIdOnce(tripId) ?: return
-        val members = tripDao.getMembersForTripOnce(tripId).map { it.toDomain() }
-        val patched = members.map { if (it.inviteToken.isBlank()) it.copy(inviteToken = InviteLinks.newToken()) else it }
-        if (patched != members) tripDao.insertMembers(patched.map { it.toEntity() })
-        if (trip.managerRecoveryToken.isNullOrBlank()) {
-            tripDao.insertTrip(trip.copy(managerRecoveryToken = InviteLinks.newToken()))
-        }
-
-        // For the specific legacy "Dwarka" trip, Vivek is the manager. For all other trips, preserve the trip's managerMemberId.
-        val legacyDwarkaId = "9710345b-ae95-49e9-a21c-b30af7389aaa"
-        val targetManagerId = if (tripId == legacyDwarkaId) {
-            patched.find { it.name.trim().equals("Vivek", ignoreCase = true) }?.id ?: trip.managerMemberId
-        } else {
-            trip.managerMemberId ?: patched.firstOrNull { it.role == MemberRole.MANAGER }?.id ?: patched.firstOrNull()?.id
-        }
-        if (targetManagerId != null) {
-            val updatedTrip = tripDao.getTripByIdOnce(tripId)!!
-            if (updatedTrip.managerMemberId != targetManagerId) {
-                tripDao.insertTrip(updatedTrip.copy(managerMemberId = targetManagerId))
-            }
-            val correctedMembers = patched.map { m ->
-                if (m.id == targetManagerId) {
-                    if (m.role != MemberRole.MANAGER) m.copy(role = MemberRole.MANAGER) else m
-                } else {
-                    if (m.role != MemberRole.MEMBER) m.copy(role = MemberRole.MEMBER) else m
-                }
-            }
-            if (correctedMembers != patched) {
-                tripDao.insertMembers(correctedMembers.map { it.toEntity() })
-            }
-        }
-    }
-
-    suspend fun deleteTrip(tripId: String) {
-        tripDao.deleteTrip(tripId)
-    }
-
-    suspend fun saveRequest(request: ExpenseRequest) {
-        tripDao.insertRequest(request.toEntity())
-    }
-
-    suspend fun deleteRequest(requestId: String) {
-        tripDao.deleteRequest(requestId)
-    }
-
-    suspend fun approveRequest(request: ExpenseRequest, expense: Expense) {
-        if (request.category == "Settlement") {
-            val fromId = request.paidBy.firstOrNull()?.memberId ?: request.fromMemberId
-            val toId = request.splitAmong.firstOrNull()?.memberId ?: ""
-            if (fromId.isNotBlank() && toId.isNotBlank()) {
-                recordSettlement(
-                    newSettlement(
-                        tripId = request.tripId,
-                        fromMemberId = fromId,
-                        toMemberId = toId,
-                        amount = request.totalAmount
-                    )
-                )
-            }
-        } else {
-            saveExpense(expense)
-        }
-        tripDao.deleteRequest(request.id)
-    }
-
-    suspend fun approveRequestDirectly(request: ExpenseRequest) {
-        approveRequest(request, request.toExpense())
-    }
-
-    suspend fun rejectRequest(requestId: String) {
-        tripDao.deleteRequest(requestId)
-    }
-
-    suspend fun findByInviteToken(token: String): Pair<Trip, Member>? {
-        tripDao.getMemberByInviteToken(token)?.let { member ->
-            val trip = tripDao.getTripByIdOnce(member.tripId) ?: return null
-            val members = tripDao.getMembersForTripOnce(member.tripId)
-            return trip.toDomain().copy(memberIds = members.map { it.id }) to member.toDomain()
-        }
-        tripDao.getTripByRecoveryToken(token)?.let { tripEntity ->
-            val members = tripDao.getMembersForTripOnce(tripEntity.id)
-            val manager = members.firstOrNull { it.id == tripEntity.managerMemberId }
-                ?: members.firstOrNull { it.role == MemberRole.MANAGER.name }
-                ?: members.firstOrNull()
-                ?: return null
-            return tripEntity.toDomain().copy(memberIds = members.map { it.id }) to manager.toDomain().copy(role = MemberRole.MANAGER)
-        }
-        return null
-    }
-
-    fun getAllTrips(): Flow<List<Trip>> =
-        combine(tripDao.getAllTrips(), tripDao.getAllMembers()) { trips, members ->
-            val membersByTrip = members.groupBy { it.tripId }
-            trips.map { entity ->
-                entity.toDomain().copy(
-                    memberIds = membersByTrip[entity.id]?.map { it.id } ?: emptyList()
-                )
-            }
-        }
-
-    fun getAllExpenses(): Flow<List<Expense>> =
-        tripDao.getAllExpenses().map { list -> list.map { it.toDomain() } }
-
-    fun getAllMembers(): Flow<List<Member>> =
-        tripDao.getAllMembers().map { list -> list.map { it.toDomain() } }
-
-    fun getTripDetails(tripId: String): Flow<Trip?> =
-        combine(tripDao.getTripById(tripId), tripDao.getMembersForTrip(tripId)) { trip, members ->
-            trip?.toDomain()?.copy(
-                memberIds = members.map { it.id }
-            )
-        }
-
-    fun getMembersForTrip(tripId: String): Flow<List<Member>> =
-        tripDao.getMembersForTrip(tripId).map { list -> list.map { it.toDomain() } }
-
-    suspend fun getMembersForTripOnce(tripId: String): List<Member> =
-        tripDao.getMembersForTripOnce(tripId).map { it.toDomain() }
-
-    fun getExpensesForTrip(tripId: String): Flow<List<Expense>> =
-        tripDao.getExpensesForTrip(tripId).map { list -> list.map { it.toDomain() } }
-
-    fun getExpenseById(expenseId: String): Flow<Expense?> =
-        tripDao.getExpenseById(expenseId).map { it?.toDomain() }
-
-    fun getSettlementsForTrip(tripId: String): Flow<List<Settlement>> =
-        tripDao.getSettlementsForTrip(tripId).map { list -> list.map { it.toDomain() } }
-
-    fun getRequestsForTrip(tripId: String): Flow<List<ExpenseRequest>> =
-        tripDao.getRequestsForTrip(tripId).map { list -> list.map { it.toDomain() } }
-
-    fun getRequestById(requestId: String): Flow<ExpenseRequest?> =
-        tripDao.getRequestById(requestId).map { it?.toDomain() }
-
-    suspend fun getMemberById(memberId: String): Member? =
-        tripDao.getMemberById(memberId)?.toDomain()
-
-    suspend fun snapshot(tripId: String): TripSnapshot? {
-        val trip = tripDao.getTripByIdOnce(tripId) ?: return null
-        val rawMembers = tripDao.getMembersForTripOnce(tripId).map { it.toDomain() }
-        val members = rawMembers.map {
-            if (it.inviteToken.isBlank()) it.copy(inviteToken = InviteLinks.newToken()) else it
-        }
-        if (members != rawMembers) {
-            tripDao.insertMembers(members.map { it.toEntity() })
-        }
-        val tripDomain = trip.toDomain()
-        val preparedTrip = if (tripDomain.managerRecoveryToken.isNullOrBlank()) {
-            val withToken = tripDomain.copy(managerRecoveryToken = InviteLinks.newToken())
-            tripDao.insertTrip(withToken.toEntity())
-            withToken
-        } else tripDomain
-
-        return TripSnapshot(
-            trip = preparedTrip.copy(memberIds = members.map { it.id }),
-            members = members,
-            expenses = tripDao.getExpensesForTripOnce(tripId).map { it.toDomain() },
-            settlements = tripDao.getSettlementsForTripOnce(tripId).map { it.toDomain() },
-            requests = tripDao.getRequestsForTripOnce(tripId).map { it.toDomain() }
-        )
-    }
-
-    suspend fun applySnapshot(snapshot: TripSnapshot) {
-        tripDao.insertTrip(snapshot.trip.toEntity())
-        tripDao.insertMembers(snapshot.members.map { it.toEntity() })
-
-        val localRequests = tripDao.getRequestsForTripOnce(snapshot.trip.id)
-        val remoteRequestIds = snapshot.requests.map { it.id }.toSet()
-        localRequests.forEach { if (it.id !in remoteRequestIds) tripDao.deleteRequest(it.id) }
-
-        val localExpenses = tripDao.getExpensesForTripOnce(snapshot.trip.id)
-        val remoteExpenseIds = snapshot.expenses.map { it.id }.toSet()
-        localExpenses.forEach { if (it.id !in remoteExpenseIds) tripDao.deleteExpense(it.id) }
-
-        val localSettlements = tripDao.getSettlementsForTripOnce(snapshot.trip.id)
-        val remoteSettlementIds = snapshot.settlements.map { it.id }.toSet()
-        localSettlements.forEach { if (it.id !in remoteSettlementIds) tripDao.deleteSettlement(it.id) }
-
-        snapshot.expenses.forEach { tripDao.insertExpense(it.toEntity()) }
-        snapshot.settlements.forEach { tripDao.insertSettlement(it.toEntity()) }
-        snapshot.requests.forEach { tripDao.insertRequest(it.toEntity()) }
-    }
-
-    fun newSettlement(
-        tripId: String,
-        fromMemberId: String,
-        toMemberId: String,
-        amount: Long
-    ) = Settlement(
-        id = UUID.randomUUID().toString(),
-        tripId = tripId,
-        fromMemberId = fromMemberId,
-        toMemberId = toMemberId,
-        amount = amount,
-        settledAt = System.currentTimeMillis()
-    )
-
-    private fun TripEntity.toDomain() = Trip(
-        id = id,
-        name = name,
-        createdAt = createdAt,
-        memberIds = emptyList(),
-        startDate = startDate,
-        endDate = endDate,
-        budget = budget,
-        accentColor = accentColor,
-        managerMemberId = managerMemberId,
-        managerRecoveryToken = managerRecoveryToken,
-        locked = locked,
-        archived = archived,
-        unlocked = unlocked,
-        categoryBudgets = categoryBudgets
-    )
-
-    private fun Trip.toEntity() = TripEntity(
-        id = id,
-        name = name,
-        createdAt = createdAt,
-        startDate = startDate,
-        endDate = endDate,
-        budget = budget,
-        accentColor = accentColor,
-        managerMemberId = managerMemberId,
-        managerRecoveryToken = managerRecoveryToken,
-        locked = locked,
-        archived = archived,
-        unlocked = unlocked,
-        categoryBudgets = categoryBudgets
-    )
-
-    private fun MemberEntity.toDomain() = Member(
-        id = id,
-        tripId = tripId,
-        name = name,
-        upiId = upiId,
-        inviteToken = inviteToken,
-        role = runCatching { MemberRole.valueOf(role) }.getOrDefault(MemberRole.MEMBER)
-    )
-
-    private fun Member.toEntity() = MemberEntity(
-        id = id,
-        tripId = tripId,
-        name = name,
-        upiId = upiId,
-        inviteToken = inviteToken,
-        role = role.name
-    )
-
-    private fun ExpenseEntity.toDomain() = Expense(
-        id = id,
-        tripId = tripId,
-        description = description,
-        totalAmount = totalAmount,
-        date = date,
-        paidBy = paidBy,
-        splitAmong = splitAmong,
-        splitMode = runCatching { SplitMode.valueOf(splitMode) }.getOrDefault(SplitMode.EQUAL),
-        category = category,
-        notes = notes,
-        isPersonal = isPersonal,
-        personalMemberId = personalMemberId
-    )
-
-    private fun Expense.toEntity() = ExpenseEntity(
-        id = id,
-        tripId = tripId,
-        description = description,
-        totalAmount = totalAmount,
-        date = date,
-        paidBy = paidBy,
-        splitAmong = splitAmong,
-        splitMode = splitMode.name,
-        category = category,
-        notes = notes,
-        isPersonal = isPersonal,
-        personalMemberId = personalMemberId
-    )
-
-    private fun SettlementEntity.toDomain() = Settlement(
-        id = id,
-        tripId = tripId,
-        fromMemberId = fromMemberId,
-        toMemberId = toMemberId,
-        amount = amount,
-        settledAt = settledAt
-    )
-
-    private fun Settlement.toEntity() = SettlementEntity(
-        id = id,
-        tripId = tripId,
-        fromMemberId = fromMemberId,
-        toMemberId = toMemberId,
-        amount = amount,
-        settledAt = settledAt
-    )
-
-    private fun ExpenseRequestEntity.toDomain() = ExpenseRequest(
-        id = id,
-        tripId = tripId,
-        fromMemberId = fromMemberId,
-        description = description,
-        totalAmount = totalAmount,
-        date = date,
-        paidBy = paidBy,
-        splitAmong = splitAmong,
-        splitMode = runCatching { SplitMode.valueOf(splitMode) }.getOrDefault(SplitMode.EQUAL),
-        category = category,
-        notes = notes,
-        isPersonal = isPersonal,
-        personalMemberId = personalMemberId,
-        receiptUri = receiptUri,
-        status = runCatching { ExpenseRequestStatus.valueOf(status) }.getOrDefault(ExpenseRequestStatus.PENDING),
-        createdAt = createdAt
-    )
-
-    private fun ExpenseRequest.toEntity() = ExpenseRequestEntity(
-        id = id,
-        tripId = tripId,
-        fromMemberId = fromMemberId,
-        description = description,
-        totalAmount = totalAmount,
-        date = date,
-        paidBy = paidBy,
-        splitAmong = splitAmong,
-        splitMode = splitMode.name,
-        category = category,
-        notes = notes,
-        isPersonal = isPersonal,
-        personalMemberId = personalMemberId,
-        receiptUri = receiptUri,
-        status = status.name,
-        createdAt = createdAt
-    )
+    /** Remove this device's access to a trip it left. docId = tripId. */
+    const val ACCESS = "access"
 }
 
-data class TripSnapshot(
+/** Something that uploads the outbox. Implemented by the sync engine. */
+fun interface SyncScheduler {
+    fun requestSync()
+}
+
+data class TripBundle(
     val trip: Trip,
     val members: List<Member>,
     val expenses: List<Expense>,
     val settlements: List<Settlement>,
     val requests: List<ExpenseRequest>
-)
+) {
+    val balances: Map<String, Long> by lazy { SettlementEngine.calculateBalances(members, expenses, settlements) }
+    val debts by lazy { SettlementEngine.simplifyDebts(balances) }
+    fun member(id: String?): Member? = members.firstOrNull { it.id == id }
+}
+
+class RepositoryException(message: String) : Exception(message)
+
+/**
+ * Single entry point for reading and changing trip data. Every change is written to Room and
+ * queued in the outbox in one transaction, then the sync engine uploads it when online.
+ */
+class TripRepository(
+    private val db: AppDatabase,
+    private val prefs: UserPreferences,
+    private val scheduler: SyncScheduler
+) {
+    private val dao = db.tripDao()
+
+    // ------------------------------------------------------------------ reads
+
+    fun observeTrips(): Flow<List<Trip>> =
+        combine(dao.observeTrips(), dao.observeAllMembers()) { trips, members ->
+            val byTrip = members.groupBy { it.tripId }
+            trips.map { it.toDomain(byTrip[it.id].orEmpty().map { m -> m.id }) }
+        }
+
+    fun observeTrip(tripId: String): Flow<Trip?> =
+        combine(dao.observeTrip(tripId), dao.observeMembers(tripId)) { trip, members ->
+            trip?.toDomain(members.map { it.id })
+        }
+
+    fun observeTripBundle(tripId: String): Flow<TripBundle?> =
+        combine(
+            observeTrip(tripId),
+            observeMembers(tripId),
+            observeExpenses(tripId),
+            observeSettlements(tripId),
+            observeRequests(tripId)
+        ) { trip, members, expenses, settlements, requests ->
+            trip?.let { TripBundle(it, members, expenses, settlements, requests) }
+        }.distinctUntilChanged()
+
+    fun observeMembers(tripId: String): Flow<List<Member>> =
+        dao.observeMembers(tripId).map { list -> list.map { it.toDomain() } }
+
+    fun observeAllMembers(): Flow<List<Member>> =
+        dao.observeAllMembers().map { list -> list.map { it.toDomain() } }
+
+    fun observeExpenses(tripId: String): Flow<List<Expense>> =
+        dao.observeExpenses(tripId).map { list -> list.map { it.toDomain() } }
+
+    fun observeAllExpenses(): Flow<List<Expense>> =
+        dao.observeAllExpenses().map { list -> list.map { it.toDomain() } }
+
+    fun observeExpense(expenseId: String): Flow<Expense?> =
+        dao.observeExpense(expenseId).map { it?.toDomain() }
+
+    fun observeSettlements(tripId: String): Flow<List<Settlement>> =
+        dao.observeSettlements(tripId).map { list -> list.map { it.toDomain() } }
+
+    fun observeAllSettlements(): Flow<List<Settlement>> =
+        dao.observeAllSettlements().map { list -> list.map { it.toDomain() } }
+
+    fun observeRequests(tripId: String): Flow<List<ExpenseRequest>> =
+        dao.observeRequests(tripId).map { list -> list.map { it.toDomain() } }
+
+    fun observeRequest(requestId: String): Flow<ExpenseRequest?> =
+        dao.observeRequest(requestId).map { it?.toDomain() }
+
+    fun observeComments(expenseId: String): Flow<List<Comment>> =
+        dao.observeComments(expenseId).map { list -> list.map { it.toDomain() } }
+
+    fun observeCommentCounts(tripId: String): Flow<Map<String, Int>> =
+        dao.observeCommentCounts(tripId).map { list -> list.associate { it.expenseId to it.count } }
+
+    fun observeActivity(tripId: String, limit: Int = 300): Flow<List<ActivityEntry>> =
+        dao.observeActivity(tripId, limit).map { list -> list.map { it.toDomain() } }
+
+    /** Number of local changes not yet uploaded. */
+    fun observePendingSyncCount(): Flow<Int> = dao.observePendingCount()
+
+    /** Number of local changes to [tripId] not yet uploaded (re-counted whenever the outbox changes). */
+    fun observePendingSyncCount(tripId: String): Flow<Int> =
+        dao.observePendingCount().map { _ -> dao.getPending().count { row -> row.tripId == tripId } }.distinctUntilChanged()
+
+    suspend fun getTrip(tripId: String): Trip? =
+        dao.getTrip(tripId)?.toDomain(dao.getMembers(tripId).map { it.id })
+
+    suspend fun getTrips(): List<Trip> = dao.getTrips().map { it.toDomain() }
+
+    suspend fun getMembers(tripId: String): List<Member> = dao.getMembers(tripId).map { it.toDomain() }
+
+    suspend fun getMember(memberId: String): Member? = dao.getMember(memberId)?.toDomain()
+
+    suspend fun getExpense(expenseId: String): Expense? = dao.getExpense(expenseId)?.toDomain()
+
+    suspend fun getExpenses(tripId: String): List<Expense> = dao.getExpenses(tripId).map { it.toDomain() }
+
+    suspend fun getSettlements(tripId: String): List<Settlement> = dao.getSettlements(tripId).map { it.toDomain() }
+
+    suspend fun getBundle(tripId: String): TripBundle? {
+        val trip = getTrip(tripId) ?: return null
+        return TripBundle(
+            trip = trip,
+            members = getMembers(tripId),
+            expenses = getExpenses(tripId),
+            settlements = getSettlements(tripId),
+            requests = dao.getRequests(tripId).map { it.toDomain() }
+        )
+    }
+
+    // ------------------------------------------------------------- identity
+
+    fun myMemberId(tripId: String): String? = prefs.memberIdFor(tripId)
+
+    fun isManager(tripId: String): Boolean = prefs.isManager(tripId)
+
+    private fun requireManager(tripId: String) {
+        if (!isManager(tripId)) throw RepositoryException("Only the trip manager can do this.")
+    }
+
+    // ---------------------------------------------------------------- trips
+
+    /**
+     * Creates a trip with [members]. [creatorMemberId] must be one of the members; that member
+     * becomes the manager and this device is linked to it.
+     */
+    suspend fun createTrip(trip: Trip, members: List<Member>, creatorMemberId: String) {
+        require(members.any { it.id == creatorMemberId }) { "Creator must be a member" }
+        val recoveryToken = InviteLinks.newToken()
+        val prepared = members.map { member ->
+            member.copy(
+                tripId = trip.id,
+                inviteToken = member.inviteToken.ifBlank { InviteLinks.newToken() },
+                role = if (member.id == creatorMemberId) MemberRole.MANAGER else if (member.isKitty) MemberRole.KITTY else MemberRole.MEMBER
+            )
+        }
+        val preparedTrip = trip.copy(
+            managerMemberId = creatorMemberId,
+            managerRecoveryToken = recoveryToken,
+            memberIds = prepared.map { it.id }
+        )
+        val creator = prepared.first { it.id == creatorMemberId }
+        prefs.claim(TripIdentity(trip.id, creatorMemberId, MemberRole.MANAGER, recoveryToken), creator.cleanName, creator.upiId)
+        prefs.setAccessRegistered(trip.id, false)
+        write(trip.id) {
+            dao.upsertTrip(preparedTrip.toEntity())
+            dao.upsertMembers(prepared.map { it.toEntity() })
+            queue(trip.id, SyncCollections.TRIP, trip.id)
+            prepared.forEach { queue(trip.id, SyncCollections.MEMBERS, it.id) }
+            queue(trip.id, SyncCollections.INVITES, trip.id)
+        }
+    }
+
+    /** Saves trip settings and the member list. Removed members' shares are re-split. Manager only. */
+    suspend fun updateTrip(trip: Trip, members: List<Member>, removedMemberIds: Set<String> = emptySet()) {
+        requireManager(trip.id)
+        val existing = dao.getMembers(trip.id).associateBy { it.id }
+        val prepared = members.map { member ->
+            val old = existing[member.id]
+            member.copy(
+                tripId = trip.id,
+                inviteToken = member.inviteToken.ifBlank { old?.inviteToken?.takeIf { it.isNotBlank() } ?: InviteLinks.newToken() },
+                claimedBy = member.claimedBy ?: old?.claimedBy
+            )
+        }
+        val expenses = dao.getExpenses(trip.id).map { it.toDomain() }
+        val sanitized = SettlementEngine.sanitizeExpensesAfterMemberRemoval(
+            expenses = expenses,
+            remainingMemberIds = prepared.filter { !it.isKitty }.map { it.id },
+            removedIds = removedMemberIds
+        )
+        val sanitizedById = sanitized.associateBy { it.id }
+        val me = myMemberId(trip.id)
+        write(trip.id) {
+            dao.upsertTrip(trip.copy(memberIds = prepared.map { it.id }).toEntity())
+            removedMemberIds.forEach {
+                dao.deleteMember(it)
+                queue(trip.id, SyncCollections.MEMBERS, it)
+            }
+            dao.upsertMembers(prepared.map { it.toEntity() })
+            prepared.forEach { queue(trip.id, SyncCollections.MEMBERS, it.id) }
+            expenses.forEach { old ->
+                val next = sanitizedById[old.id]
+                if (next == null) {
+                    dao.deleteExpense(old.id)
+                    queue(trip.id, SyncCollections.EXPENSES, old.id)
+                } else if (next != old) {
+                    dao.upsertExpense(next.copy(updatedAt = System.currentTimeMillis()).toEntity())
+                    queue(trip.id, SyncCollections.EXPENSES, old.id)
+                }
+            }
+            queue(trip.id, SyncCollections.TRIP, trip.id)
+            queue(trip.id, SyncCollections.INVITES, trip.id)
+            log(
+                trip.id, me,
+                if (removedMemberIds.isNotEmpty() || prepared.size != existing.size) ActivityType.MEMBERS_CHANGED else ActivityType.TRIP_UPDATED,
+                if (removedMemberIds.isNotEmpty() || prepared.size != existing.size) "Updated the member list" else "Updated trip settings"
+            )
+        }
+    }
+
+    /** Lock, archive or reopen a trip without touching members. Manager only. */
+    suspend fun saveTripSettings(trip: Trip) {
+        requireManager(trip.id)
+        write(trip.id) {
+            val current = dao.getTrip(trip.id)
+            dao.upsertTrip(trip.toEntity().copy(managerRecoveryToken = current?.managerRecoveryToken ?: trip.managerRecoveryToken))
+            queue(trip.id, SyncCollections.TRIP, trip.id)
+            log(trip.id, myMemberId(trip.id), ActivityType.TRIP_UPDATED, "Updated trip settings")
+        }
+    }
+
+    /** Manager: deletes the trip for everyone. Member: leaves the trip on this device. */
+    suspend fun deleteOrLeaveTrip(tripId: String) {
+        val manager = isManager(tripId)
+        db.withTransaction {
+            dao.deleteTrip(tripId)
+            dao.clearPendingForTrip(tripId)
+            val now = System.currentTimeMillis()
+            dao.upsertPending(
+                listOf(
+                    PendingSyncEntity(tripId, if (manager) SyncCollections.TRIP else SyncCollections.ACCESS, tripId, now)
+                )
+            )
+        }
+        prefs.forget(tripId)
+        scheduler.requestSync()
+    }
+
+    /**
+     * Removes a trip that no longer syncs (deleted by the manager, or this phone lost access) from this
+     * phone only. Nothing is sent to the server: there is nothing this phone is allowed to change there.
+     */
+    suspend fun removeFromThisPhone(tripId: String) {
+        db.withTransaction {
+            dao.deleteTrip(tripId)
+            dao.clearPendingForTrip(tripId)
+        }
+        prefs.forget(tripId)
+    }
+
+    // ------------------------------------------------------------- expenses
+
+    /** Adds or edits an expense. Manager only (members submit requests instead). */
+    suspend fun saveExpense(expense: Expense) {
+        requireManager(expense.tripId)
+        val existing = dao.getExpense(expense.id)
+        val me = myMemberId(expense.tripId)
+        val toSave = expense.copy(
+            createdBy = existing?.createdBy ?: expense.createdBy ?: me,
+            updatedAt = System.currentTimeMillis()
+        )
+        expense.paidBy.firstOrNull()?.memberId?.let { prefs.setLastPayerId(expense.tripId, it) }
+        write(expense.tripId) {
+            dao.upsertExpense(toSave.toEntity())
+            queue(expense.tripId, SyncCollections.EXPENSES, expense.id)
+            log(
+                expense.tripId, me,
+                if (existing == null) ActivityType.EXPENSE_ADDED else ActivityType.EXPENSE_EDITED,
+                "${if (existing == null) "Added" else "Edited"} ${expense.description} · ${Money.format(expense.totalAmount)}",
+                expense.id
+            )
+        }
+    }
+
+    /** Deletes an expense and returns it so the UI can offer Undo. Manager only. */
+    suspend fun deleteExpense(expenseId: String): Expense? {
+        val expense = dao.getExpense(expenseId)?.toDomain() ?: return null
+        requireManager(expense.tripId)
+        write(expense.tripId) {
+            dao.deleteExpense(expenseId)
+            queue(expense.tripId, SyncCollections.EXPENSES, expenseId)
+            log(
+                expense.tripId, myMemberId(expense.tripId), ActivityType.EXPENSE_DELETED,
+                "Deleted ${expense.description} · ${Money.format(expense.totalAmount)}", expenseId
+            )
+        }
+        return expense
+    }
+
+    suspend fun restoreExpense(expense: Expense) = saveExpense(expense)
+
+    // ---------------------------------------------------------- settlements
+
+    /** Records that [fromMemberId] paid [toMemberId]. Manager only. */
+    suspend fun recordSettlement(
+        tripId: String,
+        fromMemberId: String,
+        toMemberId: String,
+        amount: Long,
+        note: String? = null,
+        upiRef: String? = null
+    ): Settlement {
+        requireManager(tripId)
+        val settlement = Settlement(
+            id = UUID.randomUUID().toString(),
+            tripId = tripId,
+            fromMemberId = fromMemberId,
+            toMemberId = toMemberId,
+            amount = Money.roundToRupee(amount),
+            settledAt = System.currentTimeMillis(),
+            note = note,
+            upiRef = upiRef
+        )
+        val members = dao.getMembers(tripId).map { it.toDomain() }
+        val toKitty = members.firstOrNull { it.id == toMemberId }?.isKitty == true
+        write(tripId) {
+            dao.upsertSettlement(settlement.toEntity())
+            queue(tripId, SyncCollections.SETTLEMENTS, settlement.id)
+            log(
+                tripId, myMemberId(tripId),
+                if (toKitty) ActivityType.KITTY_CONTRIBUTION else ActivityType.SETTLEMENT_RECORDED,
+                if (toKitty) "${nameIn(members, fromMemberId)} added ${Money.format(settlement.amount)} to the kitty"
+                else "${nameIn(members, fromMemberId)} paid ${nameIn(members, toMemberId)} ${Money.format(settlement.amount)}",
+                settlement.id
+            )
+        }
+        return settlement
+    }
+
+    /** Removes a recorded payment. Manager only. */
+    suspend fun undoSettlement(settlementId: String): Settlement? {
+        val settlement = dao.getSettlement(settlementId)?.toDomain() ?: return null
+        requireManager(settlement.tripId)
+        val members = dao.getMembers(settlement.tripId).map { it.toDomain() }
+        write(settlement.tripId) {
+            dao.deleteSettlement(settlementId)
+            queue(settlement.tripId, SyncCollections.SETTLEMENTS, settlementId)
+            log(
+                settlement.tripId, myMemberId(settlement.tripId), ActivityType.SETTLEMENT_UNDONE,
+                "Removed payment ${nameIn(members, settlement.fromMemberId)} → ${nameIn(members, settlement.toMemberId)} · ${Money.format(settlement.amount)}",
+                settlementId
+            )
+        }
+        return settlement
+    }
+
+    suspend fun restoreSettlement(settlement: Settlement) {
+        requireManager(settlement.tripId)
+        write(settlement.tripId) {
+            dao.upsertSettlement(settlement.toEntity())
+            queue(settlement.tripId, SyncCollections.SETTLEMENTS, settlement.id)
+        }
+    }
+
+    // --------------------------------------------------------------- kitty
+
+    /** Turns the kitty on (creating the virtual kitty member) or changes who holds it. Manager only. */
+    suspend fun setKittyHolder(tripId: String, holderMemberId: String?) {
+        requireManager(tripId)
+        val trip = dao.getTrip(tripId) ?: return
+        val kittyId = kittyMemberId(tripId)
+        write(tripId) {
+            if (holderMemberId != null && dao.getMember(kittyId) == null) {
+                dao.upsertMembers(listOf(Member(kittyId, tripId, "Kitty", role = MemberRole.KITTY).toEntity()))
+                queue(tripId, SyncCollections.MEMBERS, kittyId)
+            }
+            dao.upsertTrip(trip.copy(kittyHolderId = holderMemberId))
+            queue(tripId, SyncCollections.TRIP, tripId)
+            log(tripId, myMemberId(tripId), ActivityType.TRIP_UPDATED, if (holderMemberId == null) "Turned off the kitty" else "Updated the kitty")
+        }
+    }
+
+    /** A member puts money into the kitty. Manager only. */
+    suspend fun contributeToKitty(tripId: String, memberId: String, amount: Long, upiRef: String? = null): Settlement =
+        recordSettlement(tripId, memberId, kittyMemberId(tripId), amount, note = "Kitty contribution", upiRef = upiRef)
+
+    fun kittyMemberId(tripId: String) = "kitty-$tripId"
+
+    // ------------------------------------------------------------- requests
+
+    /** Any member can ask the manager to add an expense or confirm a payment. */
+    suspend fun submitRequest(request: ExpenseRequest) {
+        val members = dao.getMembers(request.tripId).map { it.toDomain() }
+        write(request.tripId) {
+            dao.upsertRequest(request.toEntity())
+            queue(request.tripId, SyncCollections.REQUESTS, request.id)
+            log(
+                request.tripId, request.fromMemberId, ActivityType.REQUEST_SUBMITTED,
+                if (request.isSettlement) {
+                    "${nameIn(members, request.paidBy.firstOrNull()?.memberId)} says they paid ${nameIn(members, request.splitAmong.firstOrNull()?.memberId)} ${Money.format(request.totalAmount)}"
+                } else {
+                    "${nameIn(members, request.fromMemberId)} requested ${request.description} · ${Money.format(request.totalAmount)}"
+                },
+                request.id
+            )
+        }
+    }
+
+    /** Approves a request, optionally with the manager's edits ([edited]). Manager only. */
+    suspend fun approveRequest(request: ExpenseRequest, edited: Expense? = null) {
+        requireManager(request.tripId)
+        val members = dao.getMembers(request.tripId).map { it.toDomain() }
+        val me = myMemberId(request.tripId)
+        write(request.tripId) {
+            if (request.isSettlement) {
+                val from = request.paidBy.firstOrNull()?.memberId
+                val to = request.splitAmong.firstOrNull()?.memberId
+                if (from != null && to != null) {
+                    val settlement = Settlement(
+                        id = UUID.randomUUID().toString(),
+                        tripId = request.tripId,
+                        fromMemberId = from,
+                        toMemberId = to,
+                        amount = Money.roundToRupee(request.totalAmount),
+                        settledAt = System.currentTimeMillis(),
+                        note = request.notes,
+                        upiRef = request.receiptUri
+                    )
+                    dao.upsertSettlement(settlement.toEntity())
+                    queue(request.tripId, SyncCollections.SETTLEMENTS, settlement.id)
+                }
+            } else {
+                val expense = (edited ?: request.toExpense()).copy(
+                    createdBy = request.fromMemberId,
+                    updatedAt = System.currentTimeMillis()
+                )
+                dao.upsertExpense(expense.toEntity())
+                queue(request.tripId, SyncCollections.EXPENSES, expense.id)
+            }
+            dao.deleteRequest(request.id)
+            queue(request.tripId, SyncCollections.REQUESTS, request.id)
+            log(
+                request.tripId, me, ActivityType.REQUEST_APPROVED,
+                "Approved ${nameIn(members, request.fromMemberId)}'s request: ${request.description} · ${Money.format(request.totalAmount)}",
+                request.id
+            )
+        }
+    }
+
+    /** Rejects a request. Manager, or the member who sent it (to withdraw it). */
+    suspend fun rejectRequest(request: ExpenseRequest) {
+        val me = myMemberId(request.tripId)
+        if (!isManager(request.tripId) && me != request.fromMemberId) {
+            throw RepositoryException("Only the trip manager can reject requests.")
+        }
+        val members = dao.getMembers(request.tripId).map { it.toDomain() }
+        write(request.tripId) {
+            dao.deleteRequest(request.id)
+            queue(request.tripId, SyncCollections.REQUESTS, request.id)
+            log(
+                request.tripId, me, ActivityType.REQUEST_REJECTED,
+                if (me == request.fromMemberId) "Withdrew a request: ${request.description}"
+                else "Declined ${nameIn(members, request.fromMemberId)}'s request: ${request.description}",
+                request.id
+            )
+        }
+    }
+
+    // -------------------------------------------------------------- comments
+
+    suspend fun addComment(tripId: String, expenseId: String, text: String): Comment? {
+        val me = myMemberId(tripId) ?: return null
+        val trimmed = text.trim().take(500)
+        if (trimmed.isEmpty()) return null
+        val comment = Comment(UUID.randomUUID().toString(), tripId, expenseId, me, trimmed, System.currentTimeMillis())
+        val expense = dao.getExpense(expenseId)
+        write(tripId) {
+            dao.upsertComment(comment.toEntity())
+            queue(tripId, SyncCollections.COMMENTS, comment.id)
+            log(tripId, me, ActivityType.COMMENT_ADDED, "Commented on ${expense?.description ?: "an expense"}: \"${trimmed.take(60)}\"", expenseId)
+        }
+        return comment
+    }
+
+    /** Deletes a comment. Its author or the manager. */
+    suspend fun deleteComment(commentId: String) {
+        val comment = dao.getComment(commentId) ?: return
+        if (comment.memberId != myMemberId(comment.tripId) && !isManager(comment.tripId)) {
+            throw RepositoryException("You can only delete your own comments.")
+        }
+        write(comment.tripId) {
+            dao.deleteComment(commentId)
+            queue(comment.tripId, SyncCollections.COMMENTS, commentId)
+        }
+    }
+
+    // --------------------------------------------------------------- members
+
+    /** Updates a member's UPI ID. The manager can edit anyone; members only themselves. */
+    suspend fun updateMemberUpi(memberId: String, upiId: String?) {
+        val member = dao.getMember(memberId)?.toDomain()
+            ?: throw RepositoryException("This person is no longer in the trip, so their UPI ID can't be changed.")
+        if (!isManager(member.tripId) && myMemberId(member.tripId) != memberId) {
+            throw RepositoryException("You can only change your own UPI ID.")
+        }
+        write(member.tripId) {
+            dao.upsertMembers(listOf(member.copy(upiId = upiId?.trim()?.ifBlank { null }).toEntity()))
+            queue(member.tripId, SyncCollections.MEMBERS, memberId)
+        }
+    }
+
+    /** Sets the profile UPI ID and copies it to "me" in every trip. */
+    suspend fun updateMyUpiEverywhere(upiId: String) {
+        prefs.setUpiId(upiId)
+        prefs.identities.value.forEach { (tripId, identity) ->
+            val member = dao.getMember(identity.memberId) ?: return@forEach
+            if (member.upiId != upiId.trim()) {
+                write(tripId) {
+                    dao.upsertMembers(listOf(member.copy(upiId = upiId.trim().ifBlank { null })))
+                    queue(tripId, SyncCollections.MEMBERS, member.id)
+                }
+            }
+        }
+    }
+
+    /** Gives a member a fresh invite link; the old link stops working and the claim is reset. Manager only. */
+    suspend fun regenerateInvite(memberId: String): Member? {
+        val member = dao.getMember(memberId)?.toDomain() ?: return null
+        requireManager(member.tripId)
+        val updated = member.copy(inviteToken = InviteLinks.newToken(), claimedBy = null)
+        write(member.tripId) {
+            dao.upsertMembers(listOf(updated.toEntity()))
+            queue(member.tripId, SyncCollections.MEMBERS, memberId)
+            queue(member.tripId, SyncCollections.INVITES, member.tripId)
+        }
+        return updated
+    }
+
+    /** New manager recovery link; the old one stops working. Manager only. */
+    suspend fun regenerateManagerRecovery(tripId: String): String? {
+        requireManager(tripId)
+        val trip = dao.getTrip(tripId) ?: return null
+        val token = InviteLinks.newToken()
+        write(tripId) {
+            dao.upsertTrip(trip.copy(managerRecoveryToken = token))
+            queue(tripId, SyncCollections.INVITES, tripId)
+        }
+        val identity = prefs.identityFor(tripId)
+        if (identity != null) prefs.claim(identity.copy(token = token))
+        return token
+    }
+
+    /** Local lookup used when a link for a trip already on this device is opened. */
+    suspend fun findByInviteToken(token: String): Pair<Trip, Member>? {
+        dao.getMemberByInviteToken(token)?.let { member ->
+            val trip = dao.getTrip(member.tripId) ?: return null
+            return trip.toDomain() to member.toDomain()
+        }
+        dao.getTripByRecoveryToken(token)?.let { trip ->
+            val manager = dao.getMembers(trip.id).firstOrNull { it.id == trip.managerMemberId } ?: return null
+            return trip.toDomain() to manager.toDomain().copy(role = MemberRole.MANAGER)
+        }
+        return null
+    }
+
+    // ------------------------------------------------------------- migration
+
+    /**
+     * Runs once per install, at app start before any sync: forgets identities whose trip is not in
+     * Room. Version 1 deleted trips on this phone only and kept their identities, and the trips
+     * still exist online, so the first pull would download them again. Fresh installs have no
+     * identities, so this does nothing there. It must not run again later: creating or joining a
+     * trip saves the identity before the trip row, and a join can finish before the trip downloads,
+     * so the flag is set after the first run whatever it found.
+     */
+    suspend fun forgetIdentitiesWithoutLocalTrip() {
+        if (prefs.isOrphanIdentityCleanupDone()) return
+        val localTripIds = dao.getTrips().mapTo(HashSet()) { it.id }
+        prefs.identities.value.keys
+            .filter { it !in localTripIds }
+            .forEach { prefs.forget(it) }
+        prefs.setOrphanIdentityCleanupDone()
+    }
+
+    /**
+     * Trips managed on this device that were created by version 1 of the app: upload them once in
+     * full so invite tokens move into /invites and the manager's access gets registered.
+     */
+    suspend fun queueLegacyMigration() {
+        val now = System.currentTimeMillis()
+        prefs.identities.value.values.filter { it.role == MemberRole.MANAGER }.forEach { identity ->
+            val tripId = identity.tripId
+            if (prefs.isLegacyMigrated(tripId)) return@forEach
+            val trip = dao.getTrip(tripId) ?: return@forEach
+            val members = dao.getMembers(tripId)
+            // Version 1 phones may hold a different token than the trip's recovery token, which is the one the
+            // rules accept for registering; the phone and the trip must use the same one.
+            val tripToken = trip.managerRecoveryToken?.takeIf { it.isNotBlank() } ?: identity.token.ifBlank { InviteLinks.newToken() }
+            db.withTransaction {
+                if (trip.managerRecoveryToken != tripToken) {
+                    dao.upsertTrip(trip.copy(managerRecoveryToken = tripToken))
+                }
+                val patched = members.map { if (it.inviteToken.isBlank()) it.copy(inviteToken = InviteLinks.newToken()) else it }
+                dao.upsertMembers(patched)
+                dao.upsertPending(
+                    listOf(PendingSyncEntity(tripId, SyncCollections.TRIP, tripId, now)) +
+                        patched.map { PendingSyncEntity(tripId, SyncCollections.MEMBERS, it.id, now) } +
+                        PendingSyncEntity(tripId, SyncCollections.INVITES, tripId, now)
+                )
+            }
+            if (identity.token != tripToken) prefs.claim(identity.copy(token = tripToken))
+            prefs.setLegacyMigrated(tripId)
+        }
+        scheduler.requestSync()
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private suspend fun write(tripId: String, block: suspend WriteScope.() -> Unit) {
+        val scope = WriteScope()
+        db.withTransaction {
+            scope.block()
+            dao.upsertPending(scope.pending)
+            scope.activity.forEach { dao.upsertActivity(it.toEntity()) }
+            dao.upsertPending(scope.activity.map { PendingSyncEntity(tripId, SyncCollections.ACTIVITY, it.id, System.currentTimeMillis()) })
+        }
+        scheduler.requestSync()
+    }
+
+    private inner class WriteScope {
+        val pending = mutableListOf<PendingSyncEntity>()
+        val activity = mutableListOf<ActivityEntry>()
+
+        fun queue(tripId: String, collection: String, docId: String) {
+            pending += PendingSyncEntity(tripId, collection, docId, System.currentTimeMillis())
+        }
+
+        fun log(tripId: String, memberId: String?, type: ActivityType, message: String, refId: String? = null) {
+            activity += ActivityEntry(UUID.randomUUID().toString(), tripId, memberId, type, message, refId, System.currentTimeMillis())
+        }
+    }
+
+    private fun nameIn(members: List<Member>, id: String?): String =
+        members.firstOrNull { it.id == id }?.cleanName ?: "Someone"
+}

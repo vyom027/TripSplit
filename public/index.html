@@ -3,109 +3,345 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TripSplit — Join Trip</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F2F2F7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <title>Join a trip · TripSplit</title>
   <style>
-    body {
-      margin: 0;
-      padding: 0;
-      background-color: #0b0f19;
-      color: #f1f5f9;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      text-align: center;
-      padding: 24px;
+    :root {
+      --bg: #F2F2F7;
+      --surface: #FFFFFF;
+      --text: #0B0B0F;
+      --secondary: #6B6B73;
+      --accent: #0A66D6;
+      --on-accent: #FFFFFF;
+      --separator: rgba(11, 11, 15, 0.10);
+      --fill: rgba(11, 11, 15, 0.05);
+      --radius-card: 20px;
+      --radius-control: 14px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Roboto Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000000;
+        --surface: #181818;
+        --text: #FFFFFF;
+        --secondary: #A1A1A6;
+        --accent: #4C9DFF;
+        --on-accent: #000000;
+        --separator: rgba(255, 255, 255, 0.12);
+        --fill: rgba(255, 255, 255, 0.06);
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
       box-sizing: border-box;
     }
 
-    .card {
-      background: #151d2f;
-      border: 1px solid #23314e;
-      border-radius: 20px;
-      padding: 32px 24px;
-      max-width: 400px;
-      width: 100%;
-      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+    html {
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
     }
 
-    .logo {
-      font-size: 40px;
-      margin-bottom: 12px;
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 16px;
+      line-height: 1.5;
+    }
+
+    main {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--separator);
+      border-radius: var(--radius-card);
+      padding: 28px 24px;
+    }
+
+    .mark {
+      width: 56px;
+      height: 56px;
+      border-radius: 16px;
+      background: var(--accent);
+      color: var(--on-accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 20px;
+    }
+
+    .mark svg {
+      width: 32px;
+      height: 32px;
     }
 
     h1 {
       font-size: 24px;
-      font-weight: 800;
-      margin: 0 0 8px 0;
-      color: #ffffff;
-      letter-spacing: -0.5px;
+      line-height: 1.25;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin: 0 0 8px;
+    }
+
+    h2 {
+      font-size: 17px;
+      line-height: 1.3;
+      font-weight: 600;
+      margin: 0 0 4px;
     }
 
     p {
-      font-size: 14px;
-      color: #94a3b8;
-      line-height: 1.5;
-      margin: 0 0 24px 0;
+      margin: 0;
+      color: var(--secondary);
     }
 
-    .btn {
-      display: inline-block;
-      background: #bef264;
-      color: #0b0f19;
-      font-weight: 700;
-      font-size: 15px;
-      padding: 14px 28px;
-      border-radius: 12px;
-      text-decoration: none;
-      transition: transform 0.1s ease;
+    .lead {
+      margin-bottom: 24px;
+    }
+
+    .button {
+      display: flex;
+      align-items: center;
+      justify-content: center;
       width: 100%;
-      box-sizing: border-box;
+      min-height: 48px;
+      padding: 12px 20px;
+      border-radius: var(--radius-control);
+      font: inherit;
+      font-size: 17px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
     }
 
-    .btn:active {
-      transform: scale(0.98);
+    .button-primary {
+      background: var(--accent);
+      color: var(--on-accent);
+      border: 0;
     }
 
-    .hint {
+    .button-secondary {
+      background: transparent;
+      color: var(--accent);
+      border: 1px solid var(--separator);
+      min-height: 44px;
+      font-size: 16px;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .button {
+        transition: transform 120ms ease, opacity 120ms ease;
+      }
+
+      .button:active {
+        transform: scale(0.98);
+        opacity: 0.9;
+      }
+    }
+
+    a:focus-visible,
+    button:focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 3px;
+    }
+
+    .install {
+      margin-top: 28px;
+      padding-top: 24px;
+      border-top: 1px solid var(--separator);
+    }
+
+    .install p {
+      margin-bottom: 16px;
+    }
+
+    .label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--secondary);
+      margin-bottom: 6px;
+    }
+
+    .code {
+      display: block;
+      width: 100%;
+      margin: 0 0 12px;
+      padding: 14px 16px;
+      border-radius: var(--radius-control);
+      background: var(--fill);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 15px;
+      line-height: 1.5;
+      word-break: break-all;
+      -webkit-user-select: all;
+      user-select: all;
+    }
+
+    .status {
+      min-height: 1.5em;
+      margin-top: 8px;
+      font-size: 14px;
+      color: var(--secondary);
+      text-align: center;
+    }
+
+    .note {
       margin-top: 16px;
-      font-size: 12px;
-      color: #64748b;
+      font-size: 14px;
+    }
+
+    [hidden] {
+      display: none !important;
     }
   </style>
-  <script>
-    window.addEventListener('DOMContentLoaded', function () {
-      var path = window.location.pathname;
-      var match = path.match(/\/(join-trip|invite|join|j)\/([a-zA-Z0-9_-]+)/);
-      if (match && match[2]) {
-        var token = match[2];
-        var appSchemeUrl = "tripsplit://join-trip/" + token;
-        var androidIntentUrl = "intent://join-trip/" + token + "#Intent;scheme=tripsplit;package=com.ljku.tripsplit;end;";
-
-        // Update direct button
-        var btn = document.getElementById("open-btn");
-        if (btn) btn.href = appSchemeUrl;
-
-        // Try direct intent bounce if on Android
-        if (/android/i.test(navigator.userAgent)) {
-          window.location.href = androidIntentUrl;
-        }
-      }
-    });
-  </script>
 </head>
 
 <body>
-  <div class="card">
-    <div class="logo">✈️</div>
-    <h1>TripSplit</h1>
-    <p>You have been invited to join an expedition on TripSplit.</p>
-    <a id="open-btn" class="btn" href="tripsplit://join-trip">Open in TripSplit</a>
-    <div class="hint">Ensure TripSplit is installed on your Android device.</div>
-  </div>
+  <main>
+    <div class="mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" focusable="false">
+        <path fill="currentColor" d="M8,7V4.5Q8,3 9.5,3H14.5Q16,3 16,4.5V7H14V5H10V7Z" />
+        <path fill="currentColor" fill-rule="evenodd"
+          d="M5,7H19Q21,7 21,9V18Q21,20 19,20H5Q3,20 3,18V9Q3,7 5,7Z M11.25,9.5H12.75V17.5H11.25Z" />
+      </svg>
+    </div>
+
+    <h1>Join a trip on TripSplit</h1>
+
+    <!-- Shown when the link carries an invite code. -->
+    <div id="with-code" hidden>
+      <p class="lead">You've been invited to split a trip's expenses. Open the invite in the app to join.</p>
+      <a id="open-btn" class="button button-primary" href="tripsplit://join-trip">Open in TripSplit</a>
+      <p id="missing-note" class="note" hidden>TripSplit doesn't seem to be installed on this phone yet.</p>
+      <p id="android-note" class="note" hidden>TripSplit is an Android app. Open this link on your Android phone.</p>
+
+      <section class="install" aria-labelledby="install-heading">
+        <h2 id="install-heading">Don't have the app yet?</h2>
+        <p>Install TripSplit, open it, tap Join and paste this code.</p>
+        <span class="label">Invite code</span>
+        <code id="invite-code" class="code"></code>
+        <button id="copy-btn" class="button button-secondary" type="button">Copy code</button>
+        <p id="copy-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+
+    <!-- Shown when there is no code in the link. -->
+    <div id="without-code" hidden>
+      <p>This link doesn't include an invite code. Ask the trip manager to share your personal invite link again,
+        then open it on your phone.</p>
+    </div>
+
+    <noscript>
+      <p>Turn on JavaScript to see your invite code, or open TripSplit, tap Join and paste this whole link.</p>
+    </noscript>
+  </main>
+
+  <script>
+    (function () {
+      var PACKAGE = 'com.ljku.tripsplit';
+      var MISSING_FLAG = 'app=missing';
+
+      var match = window.location.pathname.match(/\/(join-trip|invite|join|j)\/([a-zA-Z0-9_-]+)/);
+      var token = match && match[2] ? match[2] : null;
+      var isAndroid = /android/i.test(navigator.userAgent);
+      var cameBackFromIntent = window.location.search.indexOf(MISSING_FLAG) !== -1;
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      if (!token) {
+        byId('without-code').hidden = false;
+        return;
+      }
+
+      byId('with-code').hidden = false;
+      byId('invite-code').textContent = token;
+
+      var appSchemeUrl = 'tripsplit://join-trip/' + token;
+      // If the app isn't installed, Chrome returns here (with a flag, so we don't bounce again)
+      // instead of sending people to a store listing.
+      var fallbackUrl = window.location.origin + window.location.pathname + '?' + MISSING_FLAG;
+      var androidIntentUrl = 'intent://join-trip/' + token +
+        '#Intent;scheme=tripsplit;package=' + PACKAGE +
+        ';S.browser_fallback_url=' + encodeURIComponent(fallbackUrl) + ';end;';
+
+      byId('open-btn').href = isAndroid ? androidIntentUrl : appSchemeUrl;
+
+      if (cameBackFromIntent) {
+        byId('missing-note').hidden = false;
+      } else if (!isAndroid) {
+        byId('android-note').hidden = false;
+      } else {
+        // Try to open the app straight away.
+        window.location.href = androidIntentUrl;
+      }
+
+      var copyButton = byId('copy-btn');
+      var status = byId('copy-status');
+      var resetTimer = null;
+
+      function showStatus(message) {
+        status.textContent = message;
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(function () {
+          status.textContent = '';
+          copyButton.textContent = 'Copy code';
+        }, 3000);
+      }
+
+      function copied() {
+        copyButton.textContent = 'Copied';
+        showStatus('Invite code copied');
+      }
+
+      function legacyCopy() {
+        var codeElement = byId('invite-code');
+        var range = document.createRange();
+        range.selectNodeContents(codeElement);
+        var selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        var ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (e) {
+          ok = false;
+        }
+        if (ok) {
+          copied();
+        } else {
+          showStatus('Couldn’t copy automatically. The code is selected, so copy it from there.');
+        }
+      }
+
+      copyButton.addEventListener('click', function () {
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(token).then(copied, legacyCopy);
+        } else {
+          legacyCopy();
+        }
+      });
+    })();
+  </script>
 </body>
 
 </html>

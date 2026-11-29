@@ -1,144 +1,126 @@
-# ✈️ TripSplit
+# TripSplit
 
-> **Effortless, privacy-first group expense sharing and debt settlement for Android.**  
-> Built with **Jetpack Compose**, **Room (Offline-First)**, and **Firebase Cloud Firestore**.
+Split group-trip expenses with friends and settle up over UPI. An Android app for Indian friend
+groups: every amount is a whole number of rupees, it works offline, and nobody has to sign up.
 
-[![Android](https://img.shields.io/badge/Platform-Android-3DDC84?logo=android&logoColor=white)](https://www.android.com/)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.0+-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
-[![Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20(M3)-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
-[![Firebase](https://img.shields.io/badge/Sync-Firebase%20Firestore-FFCA28?logo=firebase&logoColor=black)](https://firebase.google.com/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+Kotlin · Jetpack Compose · Room · Firebase (Firestore + anonymous auth) · WorkManager · Glance
 
----
+## Features
 
-## 🌟 Highlights
+- **No sign-up.** The trip manager adds people and shares a personal invite link with each of them.
+  Opening the link joins the trip as that person. Each link works for one device only.
+- **Whole rupees everywhere.** Amounts are typed and shown as whole rupees (₹1,23,456 grouping).
+  Splits use largest-remainder rounding, so shares always add up exactly to the total.
+- **Flexible splits.** Equal, exact amounts, percentages, shares, and itemized bills (each item
+  shared by the people who had it, with tax, tip or service charge shared in proportion).
+  Personal expenses are tracked but never split.
+- **Kitty.** An optional shared pool: members put money in, and the kitty can pay for expenses.
+- **Settle up.** Debts are simplified to at most n-1 payments. Pay over UPI from the app, confirm the
+  payment, and send friendly reminders.
+- **Manager and members.** Only the manager adds or edits expenses, payments and trip settings.
+  Members send requests ("add this expense", "I paid Ravi") that the manager approves or declines.
+- **Comments and activity log** on every trip.
+- **Budgets** for the whole trip and per category, with alerts at 80% and 100%.
+- **Notifications** for new activity in your trips, checked by a background sync about every 30 minutes.
+- **Home-screen widget** showing what you owe or get back on your current trip, with an Add expense
+  shortcut for the manager.
+- **Export** a trip summary as PDF, CSV or an image.
+- **Friend balances across trips**, matched by the device that claimed each invite, never by name.
+- **Liquid Glass design** inspired by iOS 26: refractive glass for navigation and controls, with
+  full light and dark mode.
 
-* ⚡ **Zero-Friction Joining (No Sign-Up Needed)**  
-  No email, password, or phone number required. Friends join an expedition with a single tap using Android App Links from WhatsApp, Telegram, or SMS.
-* 🔒 **First-Claim Cloud Lock (Link Burning)**  
-  Personalized invite links are claimed on first open in Cloud Firestore. If someone else taps Devang's link later, they are safely blocked (`"This invite has already been claimed by Devang"`), preventing accidental impersonation.
-* 🛡️ **Protected Manager Privileges**  
-  The trip organizer retains a private administrative recovery key that cannot be demoted or overridden, ensuring full control over trip settings and members.
-* 📶 **Offline-First Architecture**  
-  Full functionality offline. Add expenses, view balances, and edit details in the middle of nowhere without network access; changes sync seamlessly with Firebase when back online.
-* 🧮 **Optimized Debt Simplification**  
-  Computes the minimum number of cash transfers required across all participants to settle all debts with mathematical precision.
-* 📊 **Visual Analytics & Category Breakdown**  
-  Interactive spending charts, category distributions (Food, Stay, Travel, Entertainment), and spending timelines powered by Vico and Compose graphics.
-* 🎉 **Polished Motion & Haptics**  
-  Rich micro-interactions, smooth page transitions, tactile haptic feedback, Lottie celebrations, and confetti effects upon debt settlement.
+Out of scope by design: Google sign-in, multiple currencies, receipt scanning, and translations.
 
----
-
-## 📱 App Walkthrough & Screens
+## Architecture
 
 ```
-Trip Dashboard ────┬───> ➕ Add / Edit Expense (Equal, exact, custom splits)
-                   ├───> 👥 Members & Invite Directory (One-tap WhatsApp share)
-                   ├───> 💳 Settle Up (Optimized debt minimization)
-                   ├───> 📈 Spending Analytics & Category Charts
-                   └───> ⚙️ Trip Settings & Manager Controls
+ui/            Compose screens, one ViewModel and one immutable UiState per screen
+  design/      Liquid Glass design system (tokens, glass surfaces, components)
+domain/        Pure Kotlin: Money, SettlementEngine, SpendTotals, TripSummaryBuilder, InviteLinks
+data/          Room database, TripRepository, UserPreferences (which member am I in each trip)
+sync/          SyncEngine: outbox upload, Firestore listeners, joining with invite tokens
+background/    SyncWorker (WorkManager)
+notifications/ Trip-update notifications and budget alerts
+widget/        Home-screen widget (Glance)
 ```
 
----
+- **Offline first.** Room is the source of truth. `TripRepository` writes every change and a matching
+  outbox row (`pending_sync`) in one transaction, so the app works fully offline.
+- **Per-document sync.** `SyncEngine` uploads each changed document on its own, never a whole trip,
+  so a phone with stale data can't overwrite or delete someone else's changes. Remote updates never
+  replace local documents that still have changes waiting to upload.
+- **Listeners and background sync.** Firestore snapshot listeners keep trips live while the app is
+  open. `SyncWorker` uploads and downloads every 30 minutes when online, and retries as soon as the
+  phone reconnects after a failed upload. After each run it refreshes the widget and posts notifications.
 
-## 🏗️ Architecture & Tech Stack
+## Security model
 
-TripSplit follows modern Android Architecture guidelines with Clean Architecture and a unidirectional data flow (UDF).
+Rules live in [`firestore.rules`](firestore.rules).
 
-```mermaid
-flowchart TD
-    subgraph UI ["UI Layer (Jetpack Compose Material 3)"]
-        Dashboard["Trip Dashboard"]
-        ExpenseScreen["Expense Management"]
-        SettleScreen["Settlement Engine"]
-        MembersScreen["Members & Invite Directory"]
-    end
+- Every device signs in with Firebase anonymous auth.
+- A device can read a trip only after it registers itself at `/trips/{tripId}/access/{uid}`. The rules
+  accept that registration only with a valid invite token, or when the device creates the trip in the
+  same batch.
+- Invite tokens live in `/invites/{token}`. Knowing a token is the permission to join. Anyone signed in
+  can read a single invite, but only the trip's manager can list them. A member invite is claimed by
+  the first device that uses it.
+- Only the manager writes expenses, payments, members, invites and trip settings. Members can create
+  requests and comments as themselves, and change their own UPI ID.
+- Resetting someone's invite link deletes the old invite and removes the device access that came with it.
+- The manager also has a private recovery link for moving the trip to a new phone.
 
-    subgraph Domain ["Domain & Business Logic"]
-        DebtSolver["Debt Simplifier Algorithm"]
-        InviteLinks["App Links & Token Parser"]
-        IdentityManager["User Identity & Device State"]
-    end
+## Building
 
-    subgraph Data ["Data & Sync Layer"]
-        Repo["TripRepository"]
-        RoomDB[("Room Local DB (Offline First)")]
-        CloudSync["Firebase Cloud Firestore"]
-        AnonAuth["Firebase Anonymous Auth"]
-    end
+You need a recent Android Studio (the project uses AGP 9.1 and compileSdk 36), JDK 17 or newer, and a
+Firebase project with Firestore and Anonymous Authentication turned on.
 
-    UI --> Domain
-    Domain --> Data
-    Repo <--> RoomDB
-    Repo <--> CloudSync
-    CloudSync <--> AnonAuth
-```
+1. Register an Android app with package name `com.ljku.tripsplit` and put its `google-services.json` in `app/`.
+2. Build and run the tests:
 
-### Core Technologies
-- **Language**: [Kotlin](https://kotlinlang.org/)
-- **UI Framework**: [Jetpack Compose](https://developer.android.com/jetpack/compose) with [Material Design 3](https://m3.material.io/)
-- **Persistence**: [Room Database](https://developer.android.com/training/data-storage/room) with [KSP (Kotlin Symbol Processing)](https://kotlinlang.org/docs/ksp-overview.html)
-- **Cloud Backend**: [Firebase Firestore](https://firebase.google.com/docs/firestore) & [Firebase Anonymous Authentication](https://firebase.google.com/docs/auth/android/anonymous-auth)
-- **Deep Linking**: Android App Links (`https://trip-split-f7805.web.app/join/{token}`) with `android:autoVerify="true"` and hosted `assetlinks.json`
-- **Charts & Motion**: [Vico](https://github.com/patrykandpatrick/vico) Compose Charts, [Lottie](https://airbnb.io/lottie/), [Konfetti](https://github.com/DanielMartinus/Konfetti)
+   ```bash
+   ./gradlew assembleDebug
+   ./gradlew testDebugUnitTest
+   ```
 
----
+3. For a release build, sign with your own key, then put that key's SHA-256 fingerprint in
+   [`public/.well-known/assetlinks.json`](public/.well-known/assetlinks.json) so invite links open the
+   app directly.
 
-## 🚀 Getting Started
+Invite links look like `https://trip-split-f7805.web.app/join-trip/{token}` (also `/invite/`, `/join/`
+and `/j/`), with `tripsplit://join-trip/{token}` as a fallback. When the app isn't installed, the link
+opens [`public/index.html`](public/index.html), which shows the invite code to paste into the app.
 
-### Prerequisites
-* **Android Studio**: Ladybug / Koala or newer
-* **Android SDK**: `compileSdk 36`, `minSdk 24` (Android 7.0+)
-* **JDK**: OpenJDK 17 or 21
+## Deploying
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/vyom027/TripSplit.git
-cd TripSplit
-```
+The order matters, because older app versions stop syncing once the new rules are live.
 
-### 2. Configure Firebase
-1. Create a project in the [Firebase Console](https://console.firebase.google.com/).
-2. Enable **Firestore Database** and **Anonymous Authentication**.
-3. Register an Android App with package name `com.ljku.tripsplit`.
-4. Download `google-services.json` and place it in the `app/` directory.
+1. Build and sign the new app version.
+2. Install it on every member's phone.
+3. The manager opens the new version once. This uploads trips created by the previous version,
+   moves invite tokens into `/invites` and registers the manager's access. Members' phones register
+   themselves on their next sync.
+4. Deploy the rules and the invite page:
 
-### 3. Build & Install
-```bash
-# Build Debug APK
-./gradlew assembleDebug
+   ```bash
+   firebase deploy --only firestore:rules,hosting
+   ```
 
-# Install directly to connected device
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+   `firebase.json` must point Firestore at the rules file:
 
----
+   ```json
+   "firestore": { "rules": "firestore.rules" }
+   ```
 
-## 🔗 Android App Links & Deep Linking
+The `functions/` folder holds a Cloud Function used by the first version of the app. The current app
+doesn't call it and `firebase.json` doesn't deploy it.
 
-TripSplit uses verified App Links to open invite URLs directly in the app without showing the browser disambiguation dialog:
+## License
 
-* **Domain**: `https://trip-split-f7805.web.app`
-* **Path Pattern**: `/join/{token}` or `/invite/{token}`
-* **Verification**: Hosted at `https://trip-split-f7805.web.app/.well-known/assetlinks.json`
-* **Custom Scheme Fallback**: `tripsplit://join-trip/{token}`
+MIT. See [LICENSE](LICENSE).
 
----
+## Third-party code
 
-## 🤝 Contributing
-
-Contributions, feature requests, and suggestions are welcome!
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'feat: Add AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
----
-
-## 📄 License
-
-Distributed under the MIT License. See `LICENSE` for more information.
-
+The liquid glass rendering in `app/src/main/java/com/ljku/tripsplit/ui/design` includes code adapted from
+[Backdrop (AndroidLiquidGlass)](https://github.com/Kyant0/AndroidLiquidGlass), Copyright 2025 Kyant,
+licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0). The adapted
+files say so at the top and describe what was changed. See [NOTICE](NOTICE).

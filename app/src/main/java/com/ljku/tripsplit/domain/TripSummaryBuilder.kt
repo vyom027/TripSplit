@@ -1,19 +1,13 @@
 package com.ljku.tripsplit.domain
 
-import java.text.NumberFormat
 import java.text.SimpleDateFormat
-import java.util.Currency
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 object TripSummaryBuilder {
 
-  private val currencyFormat = NumberFormat.getCurrencyInstance(Locale("en", "IN")).apply {
-    currency = Currency.getInstance("INR")
-    maximumFractionDigits = 0
-  }
-
-  private val dateFormat = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+  private const val DATE_PATTERN = "MMM dd, yyyy"
 
   fun buildShareText(
     trip: Trip,
@@ -21,17 +15,23 @@ object TripSummaryBuilder {
     expenses: List<Expense>,
     settlements: List<Settlement>
   ): String {
+    // Made per call: the phone's language can change while the app runs, and SimpleDateFormat
+    // isn't thread-safe. Trip dates are date-picker values (UTC midnight), so they are formatted
+    // in UTC to keep the same calendar day everywhere; settlement times are real local moments.
+    val locale = Locale.getDefault()
+    val dateFormat = SimpleDateFormat(DATE_PATTERN, locale)
+    val tripDateFormat = SimpleDateFormat(DATE_PATTERN, locale).apply { timeZone = TimeZone.getTimeZone("UTC") }
     val balances = SettlementEngine.calculateBalances(members, expenses, settlements)
     val pending = SettlementEngine.simplifyDebts(balances)
     val totalSpent = SpendTotals.group(expenses)
     val personalSpent = SpendTotals.personal(expenses)
 
     val builder = StringBuilder()
-    builder.appendLine("TripSplit Summary")
+    builder.appendLine("TripSplit summary")
     builder.appendLine("Trip: ${trip.name}")
     if (trip.startDate != null || trip.endDate != null) {
-      val start = trip.startDate?.let { dateFormat.format(Date(it)) } ?: "—"
-      val end = trip.endDate?.let { dateFormat.format(Date(it)) } ?: "—"
+      val start = trip.startDate?.let { tripDateFormat.format(Date(it)) } ?: "—"
+      val end = trip.endDate?.let { tripDateFormat.format(Date(it)) } ?: "—"
       builder.appendLine("Dates: $start → $end")
     }
     builder.appendLine("Group spent: ${format(totalSpent)}")
@@ -56,16 +56,17 @@ object TripSummaryBuilder {
     members.forEach { member ->
       val balance = balances[member.id] ?: 0L
       val label = when {
+        Money.isSettled(balance) -> "settled"
         balance > 0 -> "gets back ${format(balance)}"
         balance < 0 -> "owes ${format(-balance)}"
         else -> "settled"
       }
-      builder.appendLine("• ${member.name}: $label")
+      builder.appendLine("• ${member.cleanName}: $label")
     }
     builder.appendLine()
 
     if (pending.isEmpty()) {
-      builder.appendLine("All settled up!")
+      builder.appendLine("Everyone is settled up.")
     } else {
       builder.appendLine("Who owes who:")
       pending.forEach { tx ->
@@ -90,8 +91,8 @@ object TripSummaryBuilder {
     return builder.toString().trim()
   }
 
-  private fun format(cents: Long): String = currencyFormat.format(cents / 100.0)
+  private fun format(paise: Long): String = Money.format(paise)
 
   private fun List<Member>.nameFor(memberId: String): String =
-    find { it.id == memberId }?.name ?: "Someone"
+    find { it.id == memberId }?.cleanName ?: "Someone"
 }

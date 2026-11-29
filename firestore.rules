@@ -1,9 +1,192 @@
 rules_version = '2';
+
+// TripSplit security model
+// - Every device signs in anonymously.
+// - A device can see a trip only after registering under /trips/{tripId}/access/{uid},
+//   which requires a valid invite token (or creating the trip itself).
+// - Invite tokens live in /invites/{token}. Knowing the token is the permission to join;
+//   invites can't be listed except by the trip's manager.
+// - Only the manager edits expenses, settlements and trip settings. Members submit requests,
+//   comment, and edit their own member profile (UPI ID).
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      allow read, write: if request.auth != null;
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function accessPath(tripId) {
+      return /databases/$(database)/documents/trips/$(tripId)/access/$(request.auth.uid);
+    }
+
+    // Reads: state before the request.
+    function isMember(tripId) {
+      return signedIn() && exists(accessPath(tripId));
+    }
+
+    function isManager(tripId) {
+      return isMember(tripId) && get(accessPath(tripId)).data.role == 'MANAGER';
+    }
+
+    // Writes: state after the request, so a batch that registers access can write in the same commit.
+    // Registering access is itself validated by validJoin(), so this can't be abused.
+    function isMemberAfter(tripId) {
+      return signedIn() && existsAfter(accessPath(tripId));
+    }
+
+    function isManagerAfter(tripId) {
+      return isMemberAfter(tripId) && getAfter(accessPath(tripId)).data.role == 'MANAGER';
+    }
+
+    function myMemberIdAfter(tripId) {
+      return getAfter(accessPath(tripId)).data.memberId;
+    }
+
+    function tripPath(tripId) {
+      return /databases/$(database)/documents/trips/$(tripId);
+    }
+
+    function invitePath(token) {
+      return /databases/$(database)/documents/invites/$(token);
+    }
+
+    function validJoin(tripId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['memberId', 'role', 'token', 'joinedAt'])
+        && d.role in ['MANAGER', 'MEMBER']
+        && d.token is string && d.token.size() >= 20
+        && (
+          // 1. Creating a brand-new trip in the same batch.
+          (d.role == 'MANAGER'
+            && !exists(tripPath(tripId))
+            && getAfter(tripPath(tripId)).data.createdBy == request.auth.uid
+            && getAfter(tripPath(tripId)).data.managerMemberId == d.memberId)
+          ||
+          // 2. Redeeming an invite. Member invites must be claimed by this device in the same batch.
+          (exists(invitePath(d.token))
+            && get(invitePath(d.token)).data.tripId == tripId
+            && get(invitePath(d.token)).data.memberId == d.memberId
+            && get(invitePath(d.token)).data.role == d.role
+            && (d.role == 'MANAGER' || getAfter(invitePath(d.token)).data.claimedBy == request.auth.uid))
+          ||
+          // 3. Version 1 trips whose tokens are still stored on the trip / member documents.
+          (d.role == 'MANAGER'
+            && exists(tripPath(tripId))
+            && get(tripPath(tripId)).data.get('managerRecoveryToken', '') == d.token)
+          ||
+          // Members can read each other's member docs (and so these tokens): the member must not be
+          // claimed by another device, so a token can't be used to become someone who already joined.
+          (d.role == 'MEMBER'
+            && exists(/databases/$(database)/documents/trips/$(tripId)/members/$(d.memberId))
+            && get(/databases/$(database)/documents/trips/$(tripId)/members/$(d.memberId)).data.get('inviteToken', '') == d.token
+            && get(/databases/$(database)/documents/trips/$(tripId)/members/$(d.memberId)).data.get('claimedBy', null) in [null, request.auth.uid])
+        );
+    }
+
+    match /invites/{token} {
+      // Knowing the token is the capability; no enumeration.
+      allow get: if signedIn();
+      allow list: if signedIn() && isManager(resource.data.tripId);
+      // A member invite the manager recreates keeps the member's existing claim, so deleting an invite
+      // can't free up someone who already joined.
+      allow create: if isManagerAfter(request.resource.data.tripId)
+        && (request.resource.data.get('claimedBy', null) == null
+            || (request.resource.data.role == 'MEMBER' && request.resource.data.claimedBy is string));
+      allow delete: if signedIn() && isManager(resource.data.tripId);
+      // Only claimedBy can ever change, so an invite can't be re-pointed at another trip, member or role.
+      // A claim is never released: a reset link gets a new token instead.
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedBy'])
+        // A device claims an unclaimed member invite for itself.
+        && resource.data.role == 'MEMBER'
+        && resource.data.get('claimedBy', null) == null
+        && request.resource.data.claimedBy == request.auth.uid;
+    }
+
+    match /trips/{tripId} {
+      allow get: if isMember(tripId);
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && isManagerAfter(tripId);
+      allow update, delete: if isManagerAfter(tripId);
+
+      match /access/{uid} {
+        // Access docs hold the token each device registered with, so a device sees only its own;
+        // the manager sees all of them (to revoke). isMember/isManager use exists()/get() in the
+        // rules themselves, which these read rules don't affect.
+        allow get: if signedIn() && (uid == request.auth.uid || isManager(tripId));
+        allow list: if isManager(tripId);
+        allow create: if signedIn() && uid == request.auth.uid && validJoin(tripId);
+        allow update: if false;
+        allow delete: if signedIn() && (uid == request.auth.uid || isManager(tripId));
+      }
+
+      match /members/{memberId} {
+        allow read: if isMember(tripId);
+        allow create, delete: if isManagerAfter(tripId);
+        allow update: if isManagerAfter(tripId)
+          || (isMemberAfter(tripId)
+              && myMemberIdAfter(tripId) == memberId
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upiId', 'claimedBy'])
+              // claimedBy stays as it is or becomes this device; nobody else's sign-in can be put there.
+              && (request.resource.data.get('claimedBy', null) == resource.data.get('claimedBy', null)
+                  || request.resource.data.get('claimedBy', null) == request.auth.uid));
+      }
+
+      match /expenses/{docId} {
+        allow read: if isMember(tripId);
+        allow write: if isManagerAfter(tripId);
+      }
+
+      match /settlements/{docId} {
+        allow read: if isMember(tripId);
+        allow write: if isManagerAfter(tripId);
+      }
+
+      match /requests/{docId} {
+        allow read: if isMember(tripId);
+        allow create: if isMemberAfter(tripId)
+          && request.resource.data.fromMemberId == myMemberIdAfter(tripId);
+        // The manager, or the member who sent it (editing their own pending request).
+        allow update: if isManagerAfter(tripId)
+          || (isMemberAfter(tripId)
+              && resource.data.fromMemberId == myMemberIdAfter(tripId)
+              && request.resource.data.fromMemberId == resource.data.fromMemberId);
+        // resource == null: already gone on the server (e.g. approved while the sender withdrew it offline).
+        allow delete: if isManagerAfter(tripId)
+          || (isMemberAfter(tripId) && (resource == null || resource.data.fromMemberId == myMemberIdAfter(tripId)));
+      }
+
+      match /comments/{docId} {
+        allow read: if isMember(tripId);
+        allow create: if isMemberAfter(tripId)
+          && request.resource.data.memberId == myMemberIdAfter(tripId)
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 500;
+        allow update: if false;
+        allow delete: if isManagerAfter(tripId)
+          || (isMemberAfter(tripId) && (resource == null || resource.data.memberId == myMemberIdAfter(tripId)));
+      }
+
+      match /activity/{docId} {
+        allow read: if isMember(tripId);
+        // Entries are attributed: a member logs only as themselves and only their own kinds of
+        // action (requests and comments). The manager may also log entries with no member.
+        allow create: if isMemberAfter(tripId)
+          && request.resource.data.keys().hasOnly(['memberId', 'type', 'message', 'refId', 'createdAt'])
+          && request.resource.data.message is string
+          && request.resource.data.message.size() <= 1000
+          && (
+            (isManagerAfter(tripId)
+              && (request.resource.data.get('memberId', null) == null
+                  || request.resource.data.memberId == myMemberIdAfter(tripId)))
+            || (request.resource.data.get('memberId', null) == myMemberIdAfter(tripId)
+                && request.resource.data.get('type', '') in ['REQUEST_SUBMITTED', 'REQUEST_REJECTED', 'COMMENT_ADDED'])
+          );
+        allow update: if false;
+        allow delete: if isManagerAfter(tripId);
+      }
     }
   }
 }
-

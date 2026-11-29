@@ -17,3 +17,8 @@ screenshot_*.png
 .cursor/
 .kotlin/
 .firebase/
+
+# Release signing (never commit)
+keystore.properties
+*.jks
+*.keystore

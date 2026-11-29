@@ -14,31 +14,16 @@ object InviteLinks {
 
     fun appJoin(token: String): String = "$APP_SCHEME://join-trip/$token"
 
+    /**
+     * One person's invite. No separate code: the link already carries it, and Join with a link
+     * accepts the link or this whole message (see [extractToken]). The web page for the link shows
+     * the code for anyone who needs it.
+     */
     fun shareMessage(memberName: String, tripName: String, token: String): String =
-        "✈️ TripSplit Invitation\n" +
-        "You're invited to join \"$tripName\" as $memberName!\n\n" +
-        "🔗 Tap to join:\n${httpsJoin(token)}\n\n" +
-        "🔑 Trip Passcode: $token\n\n" +
-        "(Open TripSplit, tap \"+ Join\" and paste the passcode or link)"
-
-    fun allMembersShareMessage(tripName: String, members: List<Member>, managerName: String? = null): String {
-        val sb = StringBuilder()
-        sb.append("✈️ TripSplit — Join \"$tripName\"\n")
-        if (!managerName.isNullOrBlank()) {
-            val cleanManager = managerName.replace(Regex("\\s*\\([Yy]ou\\)$"), "").trim()
-            sb.append("Organized by $cleanManager\n")
-        }
-        sb.append("\nTap your personal link below to join directly:\n\n")
-        val invitees = members.filter { it.role != MemberRole.MANAGER }
-        val listToShare = if (invitees.isNotEmpty()) invitees else members
-        listToShare.forEach { m ->
-            val cleanName = m.name.replace(Regex("\\s*\\([Yy]ou\\)$"), "").trim()
-            val token = m.inviteToken.ifBlank { "pending" }
-            sb.append("• $cleanName:\n  ${httpsJoin(token)}\n\n")
-        }
-        sb.append("Each link is unique so you'll be automatically recognized in the trip!")
-        return sb.toString().trim()
-    }
+        "Join \"$tripName\" on TripSplit as $memberName.\n\n" +
+            "Tap this link to join:\n${httpsJoin(token)}\n\n" +
+            "This link is only for $memberName. If it opens in your browser, open TripSplit, " +
+            "tap Join with a link and paste this message."
 
     fun parseToken(uri: Uri?): String? {
         if (uri == null) return null
@@ -64,7 +49,9 @@ object InviteLinks {
         val knownPrefixes = listOf("/join-trip/", "/invite/", "/join/", "/j/")
         for (prefix in knownPrefixes) {
             if (trimmed.contains(prefix)) {
-                return trimmed.substringAfterLast(prefix).substringBefore("?").substringBefore("/").substringBefore(" ").trim()
+                // The token ends at the first whitespace, so a whole pasted invite message works too.
+                return trimmed.substringAfterLast(prefix).takeWhile { !it.isWhitespace() }
+                    .substringBefore("?").substringBefore("/")
             }
         }
         // Extract 24-40 char hex token if whole message was pasted

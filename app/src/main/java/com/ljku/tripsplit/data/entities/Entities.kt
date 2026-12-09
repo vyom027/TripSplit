@@ -99,7 +99,10 @@ data class SettlementEntity(
     val amount: Long,
     val settledAt: Long,
     val note: String? = null,
-    val upiRef: String? = null
+    val upiRef: String? = null,
+    val kind: String = "PAYMENT",
+    val linkId: String? = null,
+    val linkedTripName: String? = null
 )
 
 @Entity(

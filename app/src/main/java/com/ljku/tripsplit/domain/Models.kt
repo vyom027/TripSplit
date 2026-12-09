@@ -152,6 +152,29 @@ data class ExpenseItem(
     val memberIds: List<String>
 )
 
+/**
+ * What a payment record stands for. Every kind moves balances the same way (the "from" balance
+ * goes up, the "to" balance goes down), so only the wording differs.
+ */
+enum class SettlementKind {
+    /** Money that was actually paid. */
+    PAYMENT,
+
+    /** "Change who pays": "to" now owes what "from" owed. */
+    HANDOVER,
+
+    /** Old trip: what "from" owed "to" was carried into another trip. */
+    MOVED_OUT,
+
+    /** "to" owes "from": carried in from another trip, or added by hand. */
+    CARRIED_IN;
+
+    companion object {
+        /** Records from older app versions have no kind: they are plain payments. */
+        fun parse(raw: String?): SettlementKind = entries.firstOrNull { it.name == raw } ?: PAYMENT
+    }
+}
+
 data class Settlement(
     val id: String,
     val tripId: String,
@@ -161,7 +184,12 @@ data class Settlement(
     val settledAt: Long,
     val note: String? = null,
     /** UPI transaction reference when the payment came back from a UPI app. */
-    val upiRef: String? = null
+    val upiRef: String? = null,
+    val kind: SettlementKind = SettlementKind.PAYMENT,
+    /** Same id on the MOVED_OUT and CARRIED_IN halves of one carry-over. */
+    val linkId: String? = null,
+    /** The other trip's name, kept as text: friends may not have that trip on their phone. */
+    val linkedTripName: String? = null
 )
 
 data class Transaction(

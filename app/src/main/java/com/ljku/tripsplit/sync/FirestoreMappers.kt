@@ -11,6 +11,7 @@ import com.ljku.tripsplit.domain.Member
 import com.ljku.tripsplit.domain.MemberRole
 import com.ljku.tripsplit.domain.PaidShare
 import com.ljku.tripsplit.domain.Settlement
+import com.ljku.tripsplit.domain.SettlementKind
 import com.ljku.tripsplit.domain.SplitMode
 import com.ljku.tripsplit.domain.SplitShare
 import com.ljku.tripsplit.domain.Trip
@@ -69,7 +70,10 @@ internal fun Settlement.toFirestore(): Map<String, Any?> = mapOf(
     "amount" to amount,
     "settledAt" to settledAt,
     "note" to note,
-    "upiRef" to upiRef
+    "upiRef" to upiRef,
+    "kind" to kind.name,
+    "linkId" to linkId,
+    "linkedTripName" to linkedTripName
 )
 
 internal fun ExpenseRequest.toFirestore(): Map<String, Any?> = mapOf(
@@ -184,7 +188,10 @@ internal fun Map<String, Any?>.toSettlement(id: String, tripId: String) = Settle
     amount = long("amount") ?: 0L,
     settledAt = long("settledAt") ?: 0L,
     note = string("note"),
-    upiRef = string("upiRef")
+    upiRef = string("upiRef"),
+    kind = SettlementKind.parse(string("kind")),
+    linkId = string("linkId"),
+    linkedTripName = string("linkedTripName")
 )
 
 internal fun Map<String, Any?>.toRequest(id: String, tripId: String) = ExpenseRequest(

@@ -7,8 +7,10 @@ import com.ljku.tripsplit.data.TripBundle
 import com.ljku.tripsplit.domain.Money
 import com.ljku.tripsplit.domain.SettlementEngine
 import com.ljku.tripsplit.domain.SpendTotals
+import com.ljku.tripsplit.domain.describeMove
 import com.ljku.tripsplit.ui.common.Dates
 import com.ljku.tripsplit.ui.design.avatarKey
+import com.ljku.tripsplit.ui.feature.settle.label
 import com.ljku.tripsplit.ui.feature.settle.objectName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
@@ -131,7 +133,7 @@ class MemberDetailViewModel(
                 val otherIsKitty = other?.isKitty == true
                 MemberPaymentUi(
                     id = s.id,
-                    title = when {
+                    title = s.describeMove({ byId[it].label() }, me) ?: when {
                         outgoing && otherIsKitty -> "Added to the kitty"
                         outgoing -> "Paid ${other.objectName(me)}"
                         otherIsKitty -> "Paid from the kitty"

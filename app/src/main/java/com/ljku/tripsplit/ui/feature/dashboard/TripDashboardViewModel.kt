@@ -13,6 +13,7 @@ import com.ljku.tripsplit.domain.Money
 import com.ljku.tripsplit.domain.SpendTotals
 import com.ljku.tripsplit.domain.Trip
 import com.ljku.tripsplit.domain.TripSummaryBuilder
+import com.ljku.tripsplit.domain.carryOverNote
 import com.ljku.tripsplit.sync.SyncState
 import com.ljku.tripsplit.sync.TripRemoteState
 import com.ljku.tripsplit.ui.common.Dates
@@ -93,6 +94,8 @@ data class HeroUi(
     val peopleCount: Int,
     /** Null when this device doesn't know which member it is. */
     val myBalance: Long?,
+    /** Where part of my balance came from or went to: "₹167 brought in from test". */
+    val balanceNote: String? = null,
 )
 
 /** [fromName] / [toName] read "You" for this device's member; the avatar fields keep real names. */
@@ -382,12 +385,14 @@ class TripDashboardViewModel(
             if (id != null && id == me) (if (capital) "You" else "you") else name(id)
 
         // Hero
+        val myBalance = me?.let { bundle.balances[it] ?: 0L }
         val hero = HeroUi(
             groupTotal = SpendTotals.group(bundle.expenses),
             personalTotal = SpendTotals.personal(bundle.expenses),
             budget = trip.budget?.takeIf { it > 0 },
             peopleCount = people.size,
-            myBalance = me?.let { bundle.balances[it] ?: 0L },
+            myBalance = myBalance,
+            balanceNote = if (me != null && myBalance != null) carryOverNote(bundle.settlements, me, myBalance) else null,
         )
 
         // Requests

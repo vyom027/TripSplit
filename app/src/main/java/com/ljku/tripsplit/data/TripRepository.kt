@@ -13,7 +13,9 @@ import com.ljku.tripsplit.domain.MemberRole
 import com.ljku.tripsplit.domain.Money
 import com.ljku.tripsplit.domain.Settlement
 import com.ljku.tripsplit.domain.SettlementEngine
+import com.ljku.tripsplit.domain.SettlementKind
 import com.ljku.tripsplit.domain.Trip
+import com.ljku.tripsplit.domain.describeMove
 import com.ljku.tripsplit.domain.TripIdentity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -371,28 +373,162 @@ class TripRepository(
         return settlement
     }
 
-    /** Removes a recorded payment. Manager only. */
-    suspend fun undoSettlement(settlementId: String): Settlement? {
-        val settlement = dao.getSettlement(settlementId)?.toDomain() ?: return null
-        requireManager(settlement.tripId)
-        val members = dao.getMembers(settlement.tripId).map { it.toDomain() }
-        write(settlement.tripId) {
-            dao.deleteSettlement(settlementId)
-            queue(settlement.tripId, SyncCollections.SETTLEMENTS, settlementId)
-            log(
-                settlement.tripId, myMemberId(settlement.tripId), ActivityType.SETTLEMENT_UNDONE,
-                "Removed payment ${nameIn(members, settlement.fromMemberId)} → ${nameIn(members, settlement.toMemberId)} · ${Money.format(settlement.amount)}",
-                settlementId
-            )
+    /**
+     * "Change who pays": [newPayerId] takes over [amount] of what [fromMemberId] owes. One record
+     * from the old payer to the new one moves the debt. Manager only.
+     */
+    suspend fun changeWhoPays(tripId: String, fromMemberId: String, newPayerId: String, amount: Long): Settlement {
+        requireManager(tripId)
+        val members = dao.getMembers(tripId).map { it.toDomain() }
+        requirePerson(members, newPayerId)
+        if (newPayerId == fromMemberId) throw RepositoryException("Pick someone else to pay.")
+        val settlement = Settlement(
+            id = UUID.randomUUID().toString(),
+            tripId = tripId,
+            fromMemberId = fromMemberId,
+            toMemberId = newPayerId,
+            amount = Money.roundToRupee(amount),
+            settledAt = System.currentTimeMillis(),
+            kind = SettlementKind.HANDOVER
+        )
+        write(tripId) {
+            dao.upsertSettlement(settlement.toEntity())
+            queue(tripId, SyncCollections.SETTLEMENTS, settlement.id)
+            log(tripId, myMemberId(tripId), ActivityType.SETTLEMENT_RECORDED, moveSentence(settlement, members), settlement.id)
         }
         return settlement
     }
 
-    suspend fun restoreSettlement(settlement: Settlement) {
-        requireManager(settlement.tripId)
-        write(settlement.tripId) {
+    /**
+     * Carries [amount] of the old trip's open payment [oldFromId] → [oldToId] into [tripId], where
+     * [payerId] now owes [payeeId]. Closes it in the old trip (MOVED_OUT) and opens it here
+     * (CARRIED_IN) in one transaction; both halves share a link id. Manager of both trips only.
+     * Returns the half in [tripId].
+     */
+    suspend fun carryOver(
+        oldTripId: String,
+        oldFromId: String,
+        oldToId: String,
+        tripId: String,
+        payerId: String,
+        payeeId: String,
+        amount: Long
+    ): Settlement {
+        requireManager(oldTripId)
+        requireManager(tripId)
+        if (oldTripId == tripId) throw RepositoryException("Pick a different trip.")
+        val oldTrip = dao.getTrip(oldTripId) ?: throw RepositoryException("That trip is no longer on this phone.")
+        val trip = dao.getTrip(tripId) ?: throw RepositoryException("This trip is no longer on this phone.")
+        val oldMembers = dao.getMembers(oldTripId).map { it.toDomain() }
+        val members = dao.getMembers(tripId).map { it.toDomain() }
+        requirePerson(members, payerId)
+        requirePerson(members, payeeId)
+        if (payerId == payeeId) throw RepositoryException("Pick two different people.")
+        val now = System.currentTimeMillis()
+        val linkId = UUID.randomUUID().toString()
+        val rounded = Money.roundToRupee(amount)
+        val movedOut = Settlement(
+            id = UUID.randomUUID().toString(),
+            tripId = oldTripId,
+            fromMemberId = oldFromId,
+            toMemberId = oldToId,
+            amount = rounded,
+            settledAt = now,
+            kind = SettlementKind.MOVED_OUT,
+            linkId = linkId,
+            linkedTripName = trip.name
+        )
+        val carriedIn = Settlement(
+            id = UUID.randomUUID().toString(),
+            tripId = tripId,
+            // "to" owes "from".
+            fromMemberId = payeeId,
+            toMemberId = payerId,
+            amount = rounded,
+            settledAt = now,
+            kind = SettlementKind.CARRIED_IN,
+            linkId = linkId,
+            linkedTripName = oldTrip.name
+        )
+        write(tripId) {
+            dao.upsertSettlement(movedOut.toEntity())
+            queue(oldTripId, SyncCollections.SETTLEMENTS, movedOut.id)
+            log(oldTripId, myMemberId(oldTripId), ActivityType.SETTLEMENT_RECORDED, moveSentence(movedOut, oldMembers), movedOut.id)
+            dao.upsertSettlement(carriedIn.toEntity())
+            queue(tripId, SyncCollections.SETTLEMENTS, carriedIn.id)
+            log(tripId, myMemberId(tripId), ActivityType.SETTLEMENT_RECORDED, moveSentence(carriedIn, members), carriedIn.id)
+        }
+        return carriedIn
+    }
+
+    /** Adds a debt that didn't come from a trip: [payerId] owes [payeeId] [amount]. Manager only. */
+    suspend fun addOwedByHand(tripId: String, payerId: String, payeeId: String, amount: Long, note: String?): Settlement {
+        requireManager(tripId)
+        val members = dao.getMembers(tripId).map { it.toDomain() }
+        requirePerson(members, payerId)
+        requirePerson(members, payeeId)
+        if (payerId == payeeId) throw RepositoryException("Pick two different people.")
+        val settlement = Settlement(
+            id = UUID.randomUUID().toString(),
+            tripId = tripId,
+            // "to" owes "from".
+            fromMemberId = payeeId,
+            toMemberId = payerId,
+            amount = Money.roundToRupee(amount),
+            settledAt = System.currentTimeMillis(),
+            note = note?.trim()?.take(MAX_NOTE_LENGTH)?.ifBlank { null },
+            kind = SettlementKind.CARRIED_IN
+        )
+        write(tripId) {
             dao.upsertSettlement(settlement.toEntity())
-            queue(settlement.tripId, SyncCollections.SETTLEMENTS, settlement.id)
+            queue(tripId, SyncCollections.SETTLEMENTS, settlement.id)
+            log(tripId, myMemberId(tripId), ActivityType.SETTLEMENT_RECORDED, moveSentence(settlement, members), settlement.id)
+        }
+        return settlement
+    }
+
+    /**
+     * Removes a recorded payment. For a carry-over the other half goes too (when it is in a trip
+     * this phone manages), so the debt is back in the old trip. Returns everything removed, for
+     * Undo. Manager only.
+     */
+    suspend fun undoSettlement(settlementId: String): List<Settlement> {
+        val settlement = dao.getSettlement(settlementId)?.toDomain() ?: return emptyList()
+        requireManager(settlement.tripId)
+        val twins = settlement.linkId
+            ?.let { link -> dao.getSettlementsByLink(link).map { it.toDomain() } }
+            .orEmpty()
+            .filter { it.id != settlement.id && isManager(it.tripId) }
+        val removed = listOf(settlement) + twins
+        val membersByTrip = removed.map { it.tripId }.distinct().associateWith { id -> dao.getMembers(id).map { it.toDomain() } }
+        write(settlement.tripId) {
+            removed.forEach { s ->
+                val members = membersByTrip.getValue(s.tripId)
+                dao.deleteSettlement(s.id)
+                queue(s.tripId, SyncCollections.SETTLEMENTS, s.id)
+                log(
+                    s.tripId, myMemberId(s.tripId), ActivityType.SETTLEMENT_UNDONE,
+                    if (s.kind == SettlementKind.PAYMENT) {
+                        "Removed payment ${nameIn(members, s.fromMemberId)} → ${nameIn(members, s.toMemberId)} · ${Money.format(s.amount)}"
+                    } else {
+                        "Removed: ${moveSentence(s, members)}"
+                    },
+                    s.id
+                )
+            }
+        }
+        return removed
+    }
+
+    /** Puts back what [undoSettlement] removed. */
+    suspend fun restoreSettlements(settlements: List<Settlement>) {
+        if (settlements.isEmpty()) return
+        settlements.forEach { requireManager(it.tripId) }
+        write(settlements.first().tripId) {
+            settlements.forEach { s ->
+                dao.upsertSettlement(s.toEntity())
+                queue(s.tripId, SyncCollections.SETTLEMENTS, s.id)
+            }
         }
     }
 
@@ -656,7 +792,8 @@ class TripRepository(
             scope.block()
             dao.upsertPending(scope.pending)
             scope.activity.forEach { dao.upsertActivity(it.toEntity()) }
-            dao.upsertPending(scope.activity.map { PendingSyncEntity(tripId, SyncCollections.ACTIVITY, it.id, System.currentTimeMillis()) })
+            // Each entry's own trip: a carry-over writes to two trips in one transaction.
+            dao.upsertPending(scope.activity.map { PendingSyncEntity(it.tripId, SyncCollections.ACTIVITY, it.id, System.currentTimeMillis()) })
         }
         scheduler.requestSync()
     }
@@ -676,4 +813,21 @@ class TripRepository(
 
     private fun nameIn(members: List<Member>, id: String?): String =
         members.firstOrNull { it.id == id }?.cleanName ?: "Someone"
+
+    /** Activity sentence for a carry-over or change of payer, e.g. "K pays instead of Devang · ₹500". */
+    private fun moveSentence(settlement: Settlement, members: List<Member>): String {
+        val text = settlement.describeMove({ nameIn(members, it) })
+            ?: "${nameIn(members, settlement.fromMemberId)} paid ${nameIn(members, settlement.toMemberId)}"
+        return "$text · ${Money.format(settlement.amount)}"
+    }
+
+    /** A real person in the trip (not the kitty), so a debt can be put on them. */
+    private fun requirePerson(members: List<Member>, memberId: String) {
+        val member = members.firstOrNull { it.id == memberId }
+        if (member == null || member.isKitty) throw RepositoryException("That person isn't in this trip anymore.")
+    }
+
+    private companion object {
+        const val MAX_NOTE_LENGTH = 60
+    }
 }

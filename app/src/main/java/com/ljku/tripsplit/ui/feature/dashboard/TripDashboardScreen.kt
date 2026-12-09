@@ -478,7 +478,8 @@ private fun DashboardContent(
                 )
             }
         }
-        if (state.hasExpenses) {
+        // Also without expenses: a balance brought in from another trip still has someone to pay.
+        if (state.hasExpenses || state.debts.isNotEmpty()) {
             item(key = "debts", contentType = "debts") {
                 DebtsSection(
                     debts = state.debts,
@@ -660,6 +661,14 @@ private fun HeroCard(state: DashboardUiState.Ready, onSettleUp: () -> Unit) {
             Column(modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
                 Text(text = "Your balance", style = Ts.type.footnote, color = onColor)
                 Text(text = sentence, style = Ts.type.title3, color = onColor)
+                hero.balanceNote?.let { note ->
+                    Text(
+                        text = note,
+                        style = Ts.type.subheadline,
+                        color = onColor,
+                        modifier = Modifier.padding(top = Spacing.xxs),
+                    )
+                }
             }
             Spacer(Modifier.height(Spacing.md))
             GlassButton(

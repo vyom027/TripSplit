@@ -16,6 +16,7 @@ import com.ljku.tripsplit.domain.ExpenseRequestStatus
 import com.ljku.tripsplit.domain.Member
 import com.ljku.tripsplit.domain.MemberRole
 import com.ljku.tripsplit.domain.Settlement
+import com.ljku.tripsplit.domain.SettlementKind
 import com.ljku.tripsplit.domain.SplitMode
 import com.ljku.tripsplit.domain.Trip
 
@@ -120,7 +121,10 @@ internal fun SettlementEntity.toDomain() = Settlement(
     amount = amount,
     settledAt = settledAt,
     note = note,
-    upiRef = upiRef
+    upiRef = upiRef,
+    kind = SettlementKind.parse(kind),
+    linkId = linkId,
+    linkedTripName = linkedTripName
 )
 
 internal fun Settlement.toEntity() = SettlementEntity(
@@ -131,7 +135,10 @@ internal fun Settlement.toEntity() = SettlementEntity(
     amount = amount,
     settledAt = settledAt,
     note = note,
-    upiRef = upiRef
+    upiRef = upiRef,
+    kind = kind.name,
+    linkId = linkId,
+    linkedTripName = linkedTripName
 )
 
 internal fun ExpenseRequestEntity.toDomain() = ExpenseRequest(

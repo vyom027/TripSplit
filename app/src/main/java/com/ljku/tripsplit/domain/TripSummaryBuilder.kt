@@ -82,7 +82,8 @@ object TripSummaryBuilder {
       settlements.sortedByDescending { it.settledAt }.forEach { settlement ->
         builder.appendLine(
           "• ${dateFormat.format(Date(settlement.settledAt))}: " +
-            "${members.nameFor(settlement.fromMemberId)} → ${members.nameFor(settlement.toMemberId)} " +
+            (settlement.describeMove({ members.nameFor(it) })?.let { "$it · " }
+              ?: "${members.nameFor(settlement.fromMemberId)} → ${members.nameFor(settlement.toMemberId)} ") +
             format(settlement.amount)
         )
       }

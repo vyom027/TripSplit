@@ -11,16 +11,21 @@ import com.ljku.tripsplit.domain.Money
 import com.ljku.tripsplit.domain.Settlement
 import com.ljku.tripsplit.domain.SettlementEngine
 import com.ljku.tripsplit.domain.SpendTotals
+import com.ljku.tripsplit.domain.describeMove
 import com.ljku.tripsplit.ui.common.Dates
 import com.ljku.tripsplit.ui.design.avatarKey
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 
 // ---------------------------------------------------------------------------------------------
@@ -35,6 +40,8 @@ data class SettleUiState(
     /** Non-null while asking "Did the payment go through?" after an unclear UPI result. */
     val askPaid: PendingPayment? = null,
     val saving: Boolean = false,
+    /** Non-null while the "Bring in old balance" sheet is open. */
+    val bringIn: BringInUi? = null,
 )
 
 data class SettleData(
@@ -100,6 +107,8 @@ data class PaymentUi(
     val subtitle: String,
     val amount: Long,
     val upiRef: String?,
+    /** For one half of a carry-over: the other trip, which removing this also changes. */
+    val linkedTripName: String? = null,
 )
 
 data class PendingPayment(val fromId: String, val toId: String, val amount: Long) {
@@ -133,6 +142,9 @@ enum class SheetMode {
 
     /** Member says they put money in the kitty. */
     KittyMine,
+
+    /** Manager moves a debt to someone else ("change who pays"). */
+    ChangePayer,
 }
 
 data class AmountSheetUi(
@@ -146,7 +158,12 @@ data class AmountSheetUi(
     /** Largest allowed amount in paise; 0 means no limit. */
     val maxPaise: Long,
     val contributorId: String?,
+    /** People to pick from (Contribute, ChangePayer); the pick is [contributorId]. */
+    val choices: List<PersonOption> = emptyList(),
+    val choicesLabel: String? = null,
 ) {
+    private val needsPick: Boolean get() = mode == SheetMode.Contribute || mode == SheetMode.ChangePayer
+
     val amountPaise: Long? get() = Money.parseToPaise(draft)?.takeIf { it > 0 }
 
     val error: String?
@@ -157,10 +174,10 @@ data class AmountSheetUi(
         }
 
     val canSubmit: Boolean
-        get() = amountPaise != null && error == null && (mode != SheetMode.Contribute || contributorId != null)
+        get() = amountPaise != null && error == null && (!needsPick || contributorId != null)
 
     val dirty: Boolean
-        get() = draft != initialDraft || (mode == SheetMode.Contribute && contributorId != null)
+        get() = draft != initialDraft || (needsPick && contributorId != null)
 
     val confirmText: String
         get() = when (mode) {
@@ -168,8 +185,128 @@ data class AmountSheetUi(
             SheetMode.Record -> "Record payment"
             SheetMode.Contribute -> "Add to kitty"
             SheetMode.Claim, SheetMode.ClaimReceived, SheetMode.KittyMine -> "Send to manager"
+            SheetMode.ChangePayer -> choices.firstOrNull { it.id == contributorId }
+                ?.let { "${it.name} pays instead" } ?: "Change who pays"
         }
 }
+
+/** Which page of the "Bring in old balance" sheet is showing. */
+enum class BringPage {
+    /** Choose a trip, or add by hand. */
+    Trips,
+
+    /** Choose one of that trip's open payments. */
+    Lines,
+
+    /** Who pays whom here, and how much. */
+    Confirm,
+}
+
+data class BringTripUi(val id: String, val name: String, val subtitle: String)
+
+data class BringLineUi(
+    val tripId: String,
+    val fromId: String,
+    val toId: String,
+    /** In that trip's words: "Devang pays you". */
+    val sentence: String,
+    val amount: Long,
+    /** The same people in this trip, when found; they start picked. */
+    val suggestedPayerId: String?,
+    val suggestedPayeeId: String?,
+)
+
+data class BringInUi(
+    val page: BringPage,
+    val title: String,
+    val message: String?,
+    /** True until the other trips have been read. */
+    val loading: Boolean = false,
+    val trips: List<BringTripUi> = emptyList(),
+    val lines: List<BringLineUi> = emptyList(),
+    /** Confirm page: adding by hand (no trip to close). */
+    val byHand: Boolean = false,
+    val people: List<PersonOption> = emptyList(),
+    val payerId: String? = null,
+    val payeeId: String? = null,
+    val draft: String = "",
+    val note: String = "",
+    /** Largest allowed amount in paise; 0 means no limit. */
+    val maxPaise: Long = 0,
+) {
+    val amountPaise: Long? get() = Money.parseToPaise(draft)?.takeIf { it > 0 }
+
+    val amountError: String?
+        get() {
+            if (draft.isEmpty()) return null
+            val amount = amountPaise ?: return "Enter at least ₹1"
+            return if (maxPaise > 0 && amount > maxPaise) "That's more than the ${Money.format(maxPaise)} still open" else null
+        }
+
+    /** Why it can't be saved yet, in one line; null when it can. */
+    val blockedReason: String?
+        get() = when {
+            payerId == null -> "Pick who pays in this trip."
+            payeeId == null -> "Pick who gets paid in this trip."
+            payerId == payeeId -> "Pick two different people."
+            else -> null
+        }
+
+    val canSubmit: Boolean
+        get() = page == BringPage.Confirm && amountPaise != null && amountError == null && blockedReason == null
+
+    /** Only typed-in details are worth a "discard?" question; picks are quick to redo. */
+    val dirty: Boolean get() = byHand && (draft.isNotEmpty() || note.isNotBlank())
+
+    val confirmText: String
+        get() = amountPaise?.let { "Bring in ${Money.format(it)}" } ?: "Bring in"
+}
+
+/** The sheet's page, kept in the SavedStateHandle as one string. */
+private sealed interface BringStep {
+    fun encode(): String
+
+    data object Trips : BringStep {
+        override fun encode() = "trips"
+    }
+
+    data class Lines(val tripId: String) : BringStep {
+        override fun encode() = "lines|$tripId"
+    }
+
+    data class Line(val tripId: String, val fromId: String, val toId: String, val amount: Long) : BringStep {
+        override fun encode() = "line|$tripId|$fromId|$toId|$amount"
+    }
+
+    data object ByHand : BringStep {
+        override fun encode() = "hand"
+    }
+
+    companion object {
+        fun decode(raw: String): BringStep? {
+            val parts = raw.split('|')
+            return when (parts.firstOrNull()) {
+                "trips" -> Trips
+                "hand" -> ByHand
+                "lines" -> parts.getOrNull(1)?.let { Lines(it) }
+                "line" -> if (parts.size == 5) {
+                    parts[4].toLongOrNull()?.let { Line(parts[1], parts[2], parts[3], it) }
+                } else {
+                    null
+                }
+                else -> null
+            }
+        }
+    }
+}
+
+private data class BringForm(
+    val step: BringStep?,
+    val payer: String?,
+    val payee: String?,
+    val draft: String,
+    val note: String,
+)
 
 private data class SheetSpec(val mode: SheetMode, val fromId: String, val toId: String, val maxPaise: Long) {
     fun encode(): String = listOf(mode.name, fromId, toId, maxPaise.toString()).joinToString("|")
@@ -177,7 +314,7 @@ private data class SheetSpec(val mode: SheetMode, val fromId: String, val toId: 
     /** Paying "a different amount" or a new contribution starts empty; confirming a debt starts at the full amount. */
     val initialDraft: String
         get() = when (mode) {
-            SheetMode.Record, SheetMode.Claim, SheetMode.ClaimReceived ->
+            SheetMode.Record, SheetMode.Claim, SheetMode.ClaimReceived, SheetMode.ChangePayer ->
                 if (maxPaise > 0) Money.toRupees(maxPaise).toString() else ""
             else -> ""
         }
@@ -244,7 +381,41 @@ class SettleUpViewModel(
         )
     }
 
-    val state: StateFlow<SettleUiState> = combine(data, form, busy) { d, f, saving ->
+    private val bringForm: Flow<BringForm> = combine(
+        handle.getStateFlow(KEY_BRING, ""),
+        handle.getStateFlow(KEY_BRING_PAYER, ""),
+        handle.getStateFlow(KEY_BRING_PAYEE, ""),
+        handle.getStateFlow(KEY_BRING_DRAFT, ""),
+        handle.getStateFlow(KEY_BRING_NOTE, ""),
+    ) { step, payer, payee, draft, note ->
+        BringForm(BringStep.decode(step), payer.ifBlank { null }, payee.ifBlank { null }, draft, note)
+    }
+
+    /** Your other trips with open payments. Only read while the sheet is open; null while loading. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val oldTrips: Flow<List<OldTrip>?> = handle.getStateFlow(KEY_BRING, "")
+        .map { it.isNotEmpty() }
+        .distinctUntilChanged()
+        .flatMapLatest { open ->
+            if (!open) {
+                flowOf<List<OldTrip>?>(emptyList())
+            } else {
+                combine(
+                    repository.observeTrips(),
+                    repository.observeAllMembers(),
+                    repository.observeAllExpenses(),
+                    repository.observeAllSettlements(),
+                    prefs.identities,
+                ) { trips, members, expenses, settlements, identities ->
+                    CarryOver.openTrips(tripId, trips, members, expenses, settlements, identities)
+                }.onStart<List<OldTrip>?> { emit(null) }
+            }
+        }
+        .flowOn(Dispatchers.Default)
+
+    private val bring: Flow<Pair<BringForm, List<OldTrip>?>> = combine(bringForm, oldTrips) { f, old -> f to old }
+
+    val state: StateFlow<SettleUiState> = combine(data, form, busy, bring) { d, f, saving, (bf, old) ->
         if (d == null) {
             SettleUiState(loading = false, tripGone = true)
         } else {
@@ -254,6 +425,7 @@ class SettleUpViewModel(
                 sheet = f.spec?.let { sheetUi(it, f, d) },
                 askPaid = f.askPaid,
                 saving = saving,
+                bringIn = bringUi(bf, old, d),
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettleUiState())
@@ -303,6 +475,14 @@ class SettleUpViewModel(
                     val settlement = repository.contributeToKitty(tripId, contributor, amount)
                     closeSheet()
                     snack("Contribution added", "Undo") { undoRecorded(settlement) }
+                }
+            }
+            SheetMode.ChangePayer -> {
+                val newPayer = sheet.contributorId ?: return
+                runAction {
+                    val settlement = repository.changeWhoPays(tripId, sheet.fromId, newPayer, amount)
+                    closeSheet()
+                    snack("Who pays changed", "Undo") { undoRecorded(settlement) }
                 }
             }
             SheetMode.Claim, SheetMode.ClaimReceived, SheetMode.KittyMine -> runAction {
@@ -386,10 +566,88 @@ class SettleUpViewModel(
     // ------------------------------------------------------------------ history
 
     fun removePayment(settlementId: String) = runAction {
-        val removed = repository.undoSettlement(settlementId) ?: return@runAction
-        snack("Payment removed", "Undo") {
-            runAction(ignoreIfBusy = false) { repository.restoreSettlement(removed) }
+        val removed = repository.undoSettlement(settlementId)
+        if (removed.isEmpty()) return@runAction
+        snack(if (removed.size > 1) "Removed from both trips" else "Payment removed", "Undo") {
+            runAction(ignoreIfBusy = false) { repository.restoreSettlements(removed) }
         }
+    }
+
+    // ------------------------------------------------------------------ bring in old balance
+
+    fun openBringIn() = setBring(BringStep.Trips)
+
+    fun bringFromTrip(oldTripId: String) = setBring(BringStep.Lines(oldTripId))
+
+    fun bringByHand() = setBring(BringStep.ByHand)
+
+    /** Picks an open payment from another trip; the same people here start picked. */
+    fun bringLine(line: BringLineUi) = setBring(
+        BringStep.Line(line.tripId, line.fromId, line.toId, line.amount),
+        payer = line.suggestedPayerId,
+        payee = line.suggestedPayeeId,
+        draft = Money.toRupees(line.amount).toString(),
+    )
+
+    /** One page back; closes from the first page. */
+    fun bringBack() {
+        when (val step = currentBringStep()) {
+            is BringStep.Line -> setBring(BringStep.Lines(step.tripId))
+            is BringStep.Lines, BringStep.ByHand -> setBring(BringStep.Trips)
+            else -> closeBringIn()
+        }
+    }
+
+    fun setBringPayer(memberId: String) {
+        handle[KEY_BRING_PAYER] = memberId
+    }
+
+    fun setBringPayee(memberId: String) {
+        handle[KEY_BRING_PAYEE] = memberId
+    }
+
+    fun setBringDraft(text: String) {
+        handle[KEY_BRING_DRAFT] = Money.sanitizeInput(text)
+    }
+
+    fun setBringNote(text: String) {
+        handle[KEY_BRING_NOTE] = text.take(MAX_NOTE_LENGTH)
+    }
+
+    fun closeBringIn() {
+        handle[KEY_BRING] = ""
+        handle[KEY_BRING_PAYER] = ""
+        handle[KEY_BRING_PAYEE] = ""
+        handle[KEY_BRING_DRAFT] = ""
+        handle[KEY_BRING_NOTE] = ""
+    }
+
+    fun confirmBringIn() {
+        val ui = state.value.bringIn ?: return
+        if (!ui.canSubmit) return
+        val amount = ui.amountPaise ?: return
+        val payer = ui.payerId ?: return
+        val payee = ui.payeeId ?: return
+        val step = currentBringStep()
+        runAction {
+            val saved = when (step) {
+                is BringStep.Line -> repository.carryOver(step.tripId, step.fromId, step.toId, tripId, payer, payee, amount)
+                BringStep.ByHand -> repository.addOwedByHand(tripId, payer, payee, amount, ui.note)
+                else -> return@runAction
+            }
+            closeBringIn()
+            snack(if (step is BringStep.Line) "Brought into this trip" else "Added", "Undo") { undoRecorded(saved) }
+        }
+    }
+
+    private fun currentBringStep(): BringStep? = BringStep.decode(handle.get<String>(KEY_BRING).orEmpty())
+
+    private fun setBring(step: BringStep, payer: String? = null, payee: String? = null, draft: String = "") {
+        handle[KEY_BRING] = step.encode()
+        handle[KEY_BRING_PAYER] = payer.orEmpty()
+        handle[KEY_BRING_PAYEE] = payee.orEmpty()
+        handle[KEY_BRING_DRAFT] = draft
+        handle[KEY_BRING_NOTE] = ""
     }
 
     private fun undoRecorded(settlement: Settlement) = runAction(ignoreIfBusy = false) {
@@ -422,6 +680,9 @@ class SettleUpViewModel(
                 "Add contribution" to "Who put money in the kitty, and how much?"
             SheetMode.KittyMine ->
                 "I added money to the kitty" to "Tell the manager how much you added. They'll confirm it."
+            SheetMode.ChangePayer ->
+                "Change who pays" to
+                    "${from.subjectName(me)} ${if (spec.fromId == me) "owe" else "owes"} ${to.objectName(me)} $max. Who pays it instead?"
         }
         return AmountSheetUi(
             mode = spec.mode,
@@ -433,7 +694,107 @@ class SettleUpViewModel(
             initialDraft = spec.initialDraft,
             maxPaise = spec.maxPaise,
             contributorId = form.contributor,
+            choices = when (spec.mode) {
+                SheetMode.Contribute -> d.people
+                SheetMode.ChangePayer -> d.people.filter { it.id != spec.fromId && it.id != spec.toId }
+                else -> emptyList()
+            },
+            choicesLabel = when (spec.mode) {
+                SheetMode.Contribute -> "Who added money"
+                SheetMode.ChangePayer -> "Who pays instead"
+                else -> null
+            },
         )
+    }
+
+    private fun bringUi(form: BringForm, old: List<OldTrip>?, d: SettleData): BringInUi? {
+        val step = form.step ?: return null
+        return when (step) {
+            BringStep.Trips -> BringInUi(
+                page = BringPage.Trips,
+                title = "Bring in old balance",
+                message = "Move what someone still owes from another trip into this one, or add it by hand.",
+                loading = old == null,
+                trips = old.orEmpty().map { t ->
+                    val count = t.lines.size
+                    BringTripUi(
+                        id = t.id,
+                        name = t.name,
+                        subtitle = "${if (count == 1) "1 open payment" else "$count open payments"} · ${Money.format(t.lines.sumOf { it.amount })}",
+                    )
+                },
+            )
+            is BringStep.Lines -> linesPage(step.tripId, old, d, null)
+            is BringStep.Line -> {
+                val t = old?.firstOrNull { it.id == step.tripId }
+                val open = t?.lines?.firstOrNull { it.fromMemberId == step.fromId && it.toMemberId == step.toId }?.amount
+                if (old != null && open == null) {
+                    linesPage(step.tripId, old, d, "That payment changed in the meantime. Pick it again.")
+                } else {
+                    BringInUi(
+                        page = BringPage.Confirm,
+                        title = "From ${t?.name ?: "another trip"}",
+                        message = t?.let {
+                            "${lineSentence(it, step.fromId, step.toId)} ${Money.format(open ?: step.amount)} in ${it.name}. " +
+                                "Pick who pays whom in this trip."
+                        },
+                        people = d.people,
+                        payerId = form.payer,
+                        payeeId = form.payee,
+                        draft = form.draft,
+                        // What is still open now, in case that trip changed after the payment was picked.
+                        maxPaise = open ?: step.amount,
+                    )
+                }
+            }
+            BringStep.ByHand -> BringInUi(
+                page = BringPage.Confirm,
+                title = "Add by hand",
+                message = "For money owed outside any trip, like an old loan.",
+                byHand = true,
+                people = d.people,
+                payerId = form.payer,
+                payeeId = form.payee,
+                draft = form.draft,
+                note = form.note,
+            )
+        }
+    }
+
+    private fun linesPage(oldTripId: String, old: List<OldTrip>?, d: SettleData, notice: String?): BringInUi {
+        val t = old?.firstOrNull { it.id == oldTripId }
+        return BringInUi(
+            page = BringPage.Lines,
+            title = t?.name ?: "Bring in old balance",
+            message = when {
+                old != null && t == null -> "Nothing is left to bring in from this trip."
+                notice != null -> notice
+                else -> "Which payment do you want to bring in?"
+            },
+            loading = old == null,
+            lines = t?.let { trip ->
+                trip.lines.map { tx ->
+                    BringLineUi(
+                        tripId = trip.id,
+                        fromId = tx.fromMemberId,
+                        toId = tx.toMemberId,
+                        sentence = lineSentence(trip, tx.fromMemberId, tx.toMemberId),
+                        amount = tx.amount,
+                        suggestedPayerId = trip.members[tx.fromMemberId]
+                            ?.let { CarryOver.matchPerson(it, trip.me, d.members.values, d.myMemberId) },
+                        suggestedPayeeId = trip.members[tx.toMemberId]
+                            ?.let { CarryOver.matchPerson(it, trip.me, d.members.values, d.myMemberId) },
+                    )
+                }
+            }.orEmpty(),
+        )
+    }
+
+    /** "Devang pays you" in the other trip's words. */
+    private fun lineSentence(t: OldTrip, fromId: String, toId: String): String {
+        val from = t.members[fromId]
+        val to = t.members[toId]
+        return if (fromId == t.me) "You pay ${to.objectName(t.me)}" else "${from.subjectName(t.me)} pays ${to.objectName(t.me)}"
     }
 
     private fun buildData(bundle: TripBundle, id: Identity, focusId: String?, profileUpi: String): SettleData {
@@ -513,7 +874,7 @@ class SettleUpViewModel(
                 id = s.id,
                 fromId = s.fromMemberId,
                 toKitty = to?.isKitty == true,
-                title = if (to?.isKitty == true) {
+                title = s.describeMove({ byId[it].label() }, me) ?: if (to?.isKitty == true) {
                     "${from.subjectName(me)} added to the kitty"
                 } else {
                     "${from.subjectName(me)} paid ${to.objectName(me)}"
@@ -521,6 +882,7 @@ class SettleUpViewModel(
                 subtitle = Dates.dateTime(s.settledAt),
                 amount = s.amount,
                 upiRef = s.upiRef?.takeIf { it.isNotBlank() },
+                linkedTripName = s.linkedTripName?.takeIf { s.linkId != null && it.isNotBlank() },
             )
         }
 
@@ -550,5 +912,11 @@ class SettleUpViewModel(
         const val KEY_CONTRIBUTOR = "settle.contributor"
         const val KEY_PENDING = "settle.pendingUpi"
         const val KEY_ASK_PAID = "settle.askPaid"
+        const val KEY_BRING = "settle.bring"
+        const val KEY_BRING_PAYER = "settle.bringPayer"
+        const val KEY_BRING_PAYEE = "settle.bringPayee"
+        const val KEY_BRING_DRAFT = "settle.bringDraft"
+        const val KEY_BRING_NOTE = "settle.bringNote"
+        const val MAX_NOTE_LENGTH = 60
     }
 }

@@ -103,6 +103,10 @@ abstract class TripDao {
     @Query("DELETE FROM settlements WHERE id = :settlementId")
     abstract suspend fun deleteSettlement(settlementId: String)
 
+    /** Both halves of one carry-over, across trips. */
+    @Query("SELECT * FROM settlements WHERE linkId = :linkId")
+    abstract suspend fun getSettlementsByLink(linkId: String): List<SettlementEntity>
+
     // ---- Requests ----
     @Query("SELECT * FROM expense_requests WHERE tripId = :tripId ORDER BY createdAt DESC")
     abstract fun observeRequests(tripId: String): Flow<List<ExpenseRequestEntity>>

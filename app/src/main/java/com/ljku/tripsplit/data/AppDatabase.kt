@@ -28,7 +28,7 @@ import com.ljku.tripsplit.data.entities.TripEntity
         ActivityEntity::class,
         PendingSyncEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -38,7 +38,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "tripsplit_db")
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 // Only the very first prototype schemas (v1, v2) are thrown away; every later version migrates.
                 .fallbackToDestructiveMigrationFrom(true, 1, 2)
                 .build()
@@ -147,6 +147,15 @@ abstract class AppDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        /** Payment tags for carry-overs and "change who pays". Only adds columns: existing rows stay plain payments. */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE settlements ADD COLUMN kind TEXT NOT NULL DEFAULT 'PAYMENT'")
+                db.execSQL("ALTER TABLE settlements ADD COLUMN linkId TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE settlements ADD COLUMN linkedTripName TEXT DEFAULT NULL")
             }
         }
     }

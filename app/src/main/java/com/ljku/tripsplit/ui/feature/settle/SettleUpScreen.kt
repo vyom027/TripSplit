@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.Savings
@@ -75,11 +76,14 @@ import com.ljku.tripsplit.ui.design.GlassDialog
 import com.ljku.tripsplit.ui.design.GlassScaffold
 import com.ljku.tripsplit.ui.design.GlassSheet
 import com.ljku.tripsplit.ui.design.GlassTopBar
+import com.ljku.tripsplit.ui.design.ListGroup
+import com.ljku.tripsplit.ui.design.ListRow
 import com.ljku.tripsplit.ui.design.MinTouchTarget
 import com.ljku.tripsplit.ui.design.SkeletonList
 import com.ljku.tripsplit.ui.design.Spacing
 import com.ljku.tripsplit.ui.design.SurfaceCard
 import com.ljku.tripsplit.ui.design.Ts
+import com.ljku.tripsplit.ui.design.TsTextField
 import com.ljku.tripsplit.ui.design.rememberHaptics
 import kotlinx.coroutines.delay
 import nl.dionsegijn.konfetti.compose.KonfettiView
@@ -118,6 +122,7 @@ private fun SettleUpScreen(
     val data = state.data
     var removeTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmDiscard by rememberSaveable { mutableStateOf(false) }
+    var confirmBringDiscard by rememberSaveable { mutableStateOf(false) }
 
     // Celebrate only when the WHOLE trip goes from unsettled to settled while this screen is open.
     // The first value seen is just the baseline, so revisiting a settled trip never replays it.
@@ -188,7 +193,6 @@ private fun SettleUpScreen(
                 val current = shownSheet ?: return@GlassSheet
                 AmountSheetContent(
                     sheet = current,
-                    people = data.people,
                     saving = state.saving,
                     onDraftChange = viewModel::setDraft,
                     onPickContributor = viewModel::setContributor,
@@ -206,6 +210,46 @@ private fun SettleUpScreen(
                     },
                 )
             }
+
+            // Bring in old balance
+            val bringIn = state.bringIn
+            val shownBringIn = rememberLastNonNull(bringIn)
+            GlassSheet(
+                visible = bringIn != null,
+                onDismissRequest = {
+                    if (bringIn?.dirty == true) confirmBringDiscard = true else viewModel.closeBringIn()
+                },
+                title = shownBringIn?.title,
+            ) {
+                val current = shownBringIn ?: return@GlassSheet
+                BringInSheetContent(
+                    ui = current,
+                    saving = state.saving,
+                    onPickTrip = viewModel::bringFromTrip,
+                    onByHand = viewModel::bringByHand,
+                    onPickLine = viewModel::bringLine,
+                    onPayer = viewModel::setBringPayer,
+                    onPayee = viewModel::setBringPayee,
+                    onDraftChange = viewModel::setBringDraft,
+                    onNoteChange = viewModel::setBringNote,
+                    onBack = viewModel::bringBack,
+                    onConfirm = {
+                        if (state.bringIn?.canSubmit == true && !state.saving) viewModel.confirmBringIn()
+                    },
+                )
+            }
+            GlassDialog(
+                visible = confirmBringDiscard && state.bringIn != null,
+                title = "Discard this?",
+                message = "What you entered won't be saved.",
+                confirmText = "Discard",
+                destructive = true,
+                onConfirm = {
+                    confirmBringDiscard = false
+                    viewModel.closeBringIn()
+                },
+                onDismiss = { confirmBringDiscard = false },
+            )
 
             // "Did the payment go through?" after an unclear UPI result
             val askPaid = state.askPaid
@@ -231,7 +275,8 @@ private fun SettleUpScreen(
                 visible = removeTarget != null,
                 title = "Remove this payment?",
                 message = shownRemove?.let {
-                    "${it.title} ${Money.format(it.amount)}. Balances go back to how they were before it."
+                    val linked = it.linkedTripName?.let { trip -> " It's removed from $trip too." }.orEmpty()
+                    "${it.title} ${Money.format(it.amount)}. Balances go back to how they were before it.$linked"
                 }.orEmpty(),
                 confirmText = "Remove",
                 destructive = true,
@@ -359,6 +404,12 @@ private fun SettleUpScreen(
                                     onRecord = { viewModel.openSheet(SheetMode.Record, debt.fromId, debt.toId, debt.amount) },
                                     onRemind = { remind(debt) },
                                     onClaimReceived = { viewModel.openSheet(SheetMode.ClaimReceived, debt.fromId, debt.toId, debt.amount) },
+                                    // Needs a third person to hand the payment to; kitty lines keep their own rules.
+                                    onChangePayer = if (data.isManager && !debt.toKitty && !debt.fromKitty && data.people.size > 2) {
+                                        { viewModel.openSheet(SheetMode.ChangePayer, debt.fromId, debt.toId, debt.amount) }
+                                    } else {
+                                        null
+                                    },
                                     onCopyUpi = {
                                         debt.creditorUpi?.let { upi ->
                                             clipboard.setText(AnnotatedString(upi))
@@ -372,6 +423,20 @@ private fun SettleUpScreen(
                             item(key = "debtsGap", contentType = "gap") {
                                 Spacer(Modifier.height(Spacing.sm))
                             }
+                        }
+                    }
+
+                    if (data.isManager) {
+                        item(key = "bringIn", contentType = "action") {
+                            GlassButton(
+                                text = "Bring in old balance",
+                                onClick = viewModel::openBringIn,
+                                icon = Icons.Rounded.Add,
+                                enabled = !state.saving,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = Spacing.xl),
+                            )
                         }
                     }
 
@@ -453,6 +518,7 @@ private fun DebtCard(
     onRemind: () -> Unit,
     onClaimReceived: () -> Unit,
     onCopyUpi: () -> Unit,
+    onChangePayer: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val colors = Ts.colors
@@ -460,7 +526,7 @@ private fun DebtCard(
     val showClaimPaid = debt.iAmDebtor && !isManager && !canUpi
     val showRemind = debt.iAmCreditor && !debt.toKitty && !debt.fromKitty
     val showButtons = showClaimPaid || isManager || showRemind
-    val showLinks = canUpi || (debt.iAmCreditor && !isManager)
+    val showLinks = canUpi || (debt.iAmCreditor && !isManager) || onChangePayer != null
 
     SurfaceCard(modifier = modifier.fillMaxWidth()) {
         // The amount sits on its own line so large amounts never clip at bigger font sizes.
@@ -569,6 +635,9 @@ private fun DebtCard(
                 }
                 if (debt.iAmCreditor && !isManager) {
                     LinkButton(text = "I got paid", onClick = onClaimReceived, enabled = !saving)
+                }
+                if (onChangePayer != null) {
+                    LinkButton(text = "Change who pays", onClick = onChangePayer, enabled = !saving)
                 }
             }
         }
@@ -778,9 +847,33 @@ private fun PaymentRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun PersonPicker(
+    label: String,
+    people: List<PersonOption>,
+    selectedId: String?,
+    onPick: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+        Text(text = label, style = Ts.type.footnote, color = Ts.colors.textSecondary)
+        FlowRow(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
+            people.forEach { person ->
+                GlassChip(
+                    text = person.name,
+                    selected = person.id == selectedId,
+                    onClick = { onPick(person.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AmountSheetContent(
     sheet: AmountSheetUi,
-    people: List<PersonOption>,
     saving: Boolean,
     onDraftChange: (String) -> Unit,
     onPickContributor: (String) -> Unit,
@@ -791,23 +884,13 @@ private fun AmountSheetContent(
         sheet.message?.let { message ->
             Text(text = message, style = Ts.type.body, color = colors.textSecondary)
         }
-        if (sheet.mode == SheetMode.Contribute) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                Text(text = "Who added money", style = Ts.type.footnote, color = colors.textSecondary)
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                ) {
-                    people.forEach { person ->
-                        GlassChip(
-                            text = person.name,
-                            selected = person.id == sheet.contributorId,
-                            onClick = { onPickContributor(person.id) },
-                        )
-                    }
-                }
-            }
+        if (sheet.choices.isNotEmpty()) {
+            PersonPicker(
+                label = sheet.choicesLabel.orEmpty(),
+                people = sheet.choices,
+                selectedId = sheet.contributorId,
+                onPick = onPickContributor,
+            )
         }
         AmountInput(
             rupeesText = sheet.draft,
@@ -827,5 +910,107 @@ private fun AmountSheetContent(
             loading = saving,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+/** "Bring in old balance": pick a trip, then one of its open payments, then who pays whom here. */
+@Composable
+private fun BringInSheetContent(
+    ui: BringInUi,
+    saving: Boolean,
+    onPickTrip: (String) -> Unit,
+    onByHand: () -> Unit,
+    onPickLine: (BringLineUi) -> Unit,
+    onPayer: (String) -> Unit,
+    onPayee: (String) -> Unit,
+    onDraftChange: (String) -> Unit,
+    onNoteChange: (String) -> Unit,
+    onBack: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = Ts.colors
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.lg)) {
+        ui.message?.let { message ->
+            Text(text = message, style = Ts.type.body, color = colors.textSecondary)
+        }
+        when (ui.page) {
+            BringPage.Trips -> {
+                when {
+                    ui.loading -> SkeletonList(rows = 2)
+                    ui.trips.isEmpty() -> Text(
+                        text = "None of your other trips has anything left to settle.",
+                        style = Ts.type.footnote,
+                        color = colors.textSecondary,
+                    )
+                    else -> ListGroup(header = "From a trip") {
+                        ui.trips.forEachIndexed { index, trip ->
+                            ListRow(
+                                title = trip.name,
+                                subtitle = trip.subtitle,
+                                trailing = { RowChevron() },
+                                onClick = { onPickTrip(trip.id) },
+                                showDivider = index < ui.trips.lastIndex,
+                            )
+                        }
+                    }
+                }
+                GlassButton(
+                    text = "Add by hand",
+                    onClick = onByHand,
+                    icon = Icons.Rounded.Edit,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            BringPage.Lines -> {
+                if (ui.loading) {
+                    SkeletonList(rows = 2)
+                } else if (ui.lines.isNotEmpty()) {
+                    ListGroup {
+                        ui.lines.forEachIndexed { index, line ->
+                            ListRow(
+                                title = line.sentence,
+                                trailing = { AmountText(paise = line.amount) },
+                                onClick = { onPickLine(line) },
+                                showDivider = index < ui.lines.lastIndex,
+                            )
+                        }
+                    }
+                }
+                LinkButton(text = "Back", onClick = onBack)
+            }
+            BringPage.Confirm -> {
+                PersonPicker(label = "Who pays", people = ui.people, selectedId = ui.payerId, onPick = onPayer)
+                PersonPicker(label = "Who gets paid", people = ui.people, selectedId = ui.payeeId, onPick = onPayee)
+                AmountInput(
+                    rupeesText = ui.draft,
+                    onRupeesTextChange = onDraftChange,
+                    label = "Amount",
+                    isError = ui.amountError != null,
+                    supportingText = ui.amountError ?: if (ui.maxPaise > 0) "Up to ${Money.format(ui.maxPaise)}" else null,
+                    imeAction = if (ui.byHand) ImeAction.Next else ImeAction.Done,
+                    onImeAction = { if (!ui.byHand && ui.canSubmit && !saving) onConfirm() },
+                )
+                if (ui.byHand) {
+                    TsTextField(
+                        value = ui.note,
+                        onValueChange = onNoteChange,
+                        label = "Note (optional)",
+                        placeholder = "Old loan",
+                    )
+                }
+                ui.blockedReason?.let { reason ->
+                    Text(text = reason, style = Ts.type.footnote, color = colors.textSecondary)
+                }
+                GlassButton(
+                    text = ui.confirmText,
+                    onClick = onConfirm,
+                    prominent = true,
+                    enabled = ui.canSubmit && !saving,
+                    loading = saving,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                LinkButton(text = "Back", onClick = onBack)
+            }
+        }
     }
 }
